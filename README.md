@@ -144,7 +144,7 @@ therefore skips that resolution: a service must name the org by its id.
   default `customers`) — the service's own identity for that registration, from
   auth-service's `AUTH_SERVICE_CLIENTS`. Without them it signs with `JWT_SECRET`,
   which only a realm still on the shared secret accepts.
-- `CUSTOMERS_PERMISSION_CACHE_SECONDS` — how long an answer is kept; default 15.
+- `CUSTOMERS_PERMISSION_CACHE_SECONDS` — how long an answer is kept; default 15. The memory is keyed on the credential (`credentialKey(principal)` + organization), never on the person: a session and a read-only token of one person do not share an answer (0.6.1).
 - `JWT_SECRET` — legacy HS256 realm secret, accepted while set. A realm on
   ES256 sets `AUTH_JWKS_URI` (plus `AUTH_ISSUER` / `AUTH_AUDIENCE`) instead.
 - `PORT` (3008 in the dev realm).

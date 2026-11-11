@@ -57,6 +57,9 @@ class Kv {
 
 type Seen = { host: string; method: string; path: string; authorization: string; body: string }
 const traffic: Seen[] = []
+/** Authorization headers carrying an API token that a service sent ONTO another service (never the first hop). */
+const bwtOnward: Seen[] = []
+let inFlight = 0
 const savedEnv = { ...process.env }
 const realFetch = globalThis.fetch
 
@@ -73,8 +76,12 @@ const router = (async (input: string | URL | Request, init?: RequestInit) => {
   const app = apps?.[host]
   if (!app) return realFetch(input as never, init)
   const body = ['GET', 'HEAD'].includes(req.method) ? '' : await req.clone().text()
-  traffic.push({ host, method: req.method, path: new URL(req.url).pathname, authorization: req.headers.get('authorization') ?? '', body })
-  return app.fetch(req)
+  const seen = { host, method: req.method, path: new URL(req.url).pathname, authorization: req.headers.get('authorization') ?? '', body }
+  traffic.push(seen)
+  // the first hop of a test's request is the outermost router call; anything inside it is one service calling another
+  if (inFlight > 0 && seen.authorization.startsWith('Bearer bwt_')) bwtOnward.push(seen)
+  inFlight++
+  try { return await app.fetch(req) } finally { inFlight-- }
 }) as typeof fetch
 
 interface Res { status: number; body: Record<string, any>; text: string }
@@ -127,7 +134,7 @@ beforeAll(async () => {
     AUTH_JWKS_URI: 'http://auth.test/api/.well-known/jwks.json', AUTH_URL: 'http://auth.test/api',
     IAM_SERVICE_URL: 'http://iam.test', ORG_SERVICE_URL: 'http://org.test',
     ORG_ROLE_CACHE_SECONDS: '0', CUSTOMERS_PERMISSION_CACHE_SECONDS: '0', AUTH_EXCHANGE_CACHE: 'off',
-    CUSTOMERS_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.customers, IAM_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.iam,
+    IAM_VERIFY_CALLERS: 'auth-service', CUSTOMERS_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.customers, IAM_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.iam,
   })
   delete process.env['JWT_SECRET']
   delete process.env['IAM_ORG_TOKEN_ISSUERS']
@@ -613,42 +620,72 @@ describe('14. who the events say wrote them, today', () => {
 
 // ── what the unit tests could not show ───────────────────────────────────────
 
-describe('15. probes: things the run showed', () => {
-  it('a service that forwards the Authorization header by hand passes the API token on (iam → org)', async () => {
-    // ada has not touched iam's organization keys yet, so nothing is remembered for her there
+describe('15. what the first run showed, now refused', () => {
+  it('an API token never goes past the first service: no inner call carries a bwt_ in Authorization (auth\'s /exchange-key takes it in the body)', async () => {
+    // the whole run so far: every scenario above, and the probes below add to it
+    expect(bwtOnward).toEqual([])
+    // a route that used to forward the header by hand (iam → org-service), with nothing remembered for ada
     const t = (await iam('POST', '/tokens', { token: P.ada.session, body: { name: 'ada-rw', type: 'user', scopes: ['read', 'write'] } })).body['secret'] as string
     traffic.length = 0
     const r = await iam('GET', '/orgs/acme/keys', { token: t })
-    const toOrg = traffic.filter((s) => s.host === 'org.test' && s.path.startsWith('/api/authz'))
-    // FINDING: iam's org-keys routes read the Authorization header themselves, so org-service is sent the bwt_,
-    // not the realm token. It works (org exchanges it again), but the API token travels past the first service.
-    console.info(`[e2e] iam → org Authorization: ${toOrg.map((x) => x.authorization.slice(0, 11)).join(', ')} (status ${r.status})`)
+    const toOrg = traffic.filter((x) => x.host === 'org.test' && x.path.startsWith('/api/authz'))
+    expect(r.status).toBe(200)
     expect(toOrg.length).toBeGreaterThan(0)
-    expect(toOrg.some((x) => x.authorization.startsWith('Bearer bwt_'))).toBe(true)
-    // FINDING: with the exchange memory off, requireAuth ran once per router that registers it: several exchanges for one request
-    console.info(`[e2e] exchanges for that one request to iam: ${traffic.filter((x) => x.path === '/api/exchange-key').length}`)
+    for (const x of toOrg) expect(x.authorization).not.toContain('bwt_')
+    expect(bwtOnward).toEqual([])
+    // and one request to iam is one exchange (it used to be four with the memory off)
+    expect(traffic.filter((x) => x.path === '/api/exchange-key')).toHaveLength(1)
   })
 
-  it('iam\'s permission memory is keyed on the person, so a person\'s API token rides what their session was just allowed', async () => {
-    // dan is an admin. A token may not make keys (org_key.manage asks for a signed-in person)…
+  it('iam: a person\'s API token does not ride the answer their session was just given (memory at its default)', async () => {
     const tok = (await iam('POST', '/tokens', { token: P.dan.session, body: { name: 'dan-rw2', type: 'user', scopes: ['read', 'write'] } })).body['secret'] as string
-    // dan's session has just asked iam about acme's keys (scenario 10), so iam remembers his permissions
+    // dan's session has just asked iam about acme's keys, so iam remembers his permissions for the session
+    expect((await iam('GET', '/orgs/acme/keys', { token: P.dan.session })).status).toBe(200)
     const viaToken = await iam('POST', '/orgs/acme/keys', { token: tok, body: { name: 'smuggled', role: 'member' } })
-    console.info(`[e2e] a person's API token making an organization key, after their session did: ${viaToken.status}`)
-    // FINDING (privilege escalation): the answer org-service gave the SESSION is reused for the TOKEN.
-    expect(viaToken.status).toBe(201)
-    expect((await iam('GET', '/orgs/acme/keys', { token: P.dan.session })).body['keys'].map((k: { name: string }) => k.name)).toContain('smuggled')
+    expect(viaToken.status).toBe(403)
+    expect(viaToken.body['error']).toBe('forbidden')
+    // the session itself is still allowed, and the token is refused again however often it asks
+    expect((await iam('POST', '/orgs/acme/keys', { token: tok, body: { name: 'smuggled', role: 'member' } })).status).toBe(403)
+    expect((await iam('GET', '/orgs/acme/keys', { token: P.dan.session })).body['keys'].map((k: { name: string }) => k.name)).not.toContain('smuggled')
+    // an agent of the same person is not the session either
+    const ag = (await iam('POST', '/agents', { token: P.dan.session, body: { name: 'probe' } })).body['agent']
+    const agSecret = (await iam('POST', `/agents/${ag.id}/tokens`, { token: P.dan.session, body: { name: 't', access: 'write', org_id: A.id } })).body['secret']
+    expect((await iam('POST', '/orgs/acme/keys', { token: agSecret, body: { name: 'by-agent', role: 'member' } })).status).toBe(403)
+    expect((await iam('POST', '/orgs/acme/keys', { token: P.dan.session, body: { name: 'by-session', role: 'member' } })).status).toBe(201)
   })
 
-  it('the permission cache is keyed on the person, not on the credential: a read-only token inherits what the session was just allowed (customers)', async () => {
+  it('customers: a read-only token does not inherit what the session was just allowed (permission cache ON, 15 s)', async () => {
     const cachedCall = async (token: string, method: string, path: string, body?: unknown) =>
-      (await customersCached.fetch(new Request(`http://customers.test/api${path}`, { method, headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-org-id': 'acme' }, ...(body ? { body: JSON.stringify(body) } : {}) }))).status
+      customersCached.fetch(new Request(`http://customers.test/api${path}`, { method, headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-org-id': 'acme' }, ...(body ? { body: JSON.stringify(body) } : {}) }))
     const ro = (await iam('POST', '/tokens', { token: P.bob.session, body: { name: 'ro2', type: 'user', scopes: ['read'] } })).body['secret'] as string
-    expect(await cachedCall(P.bob.session, 'GET', '/customers')).toBe(200)
-    const status = await cachedCall(ro, 'POST', '/customers', { name: 'Smuggled' })
-    console.info(`[e2e] read-only token POST with the permission cache on, after the session: ${status}`)
-    // FINDING: the entry is keyed `${userId}\0${orgId}`
-    expect(status).toBe(201)
-    expect((await rawFor(A.id).query('customers', {})).rows.map((r) => r['name'])).toContain('Smuggled')
+    const agent2 = (await iam('POST', '/agents', { token: P.bob.session, body: { name: 'cacheprobe' } })).body['agent']
+    const agentRead = (await iam('POST', `/agents/${agent2.id}/tokens`, { token: P.bob.session, body: { name: 'r', access: 'read', org_id: A.id } })).body['secret']
+    // the session fills the cache with read AND write…
+    expect((await cachedCall(P.bob.session, 'GET', '/customers')).status).toBe(200)
+    expect((await cachedCall(P.bob.session, 'POST', '/customers', { name: 'By Session' })).status).toBe(201)
+    // …the read-only token and a read-only agent of the same person do not get it
+    for (const token of [ro, agentRead]) {
+      const res = await cachedCall(token, 'POST', '/customers', { name: 'Smuggled' })
+      expect(res.status).toBe(403)
+      expect(await res.json()).toMatchObject({ permission: 'customer.write' })
+      expect((await cachedCall(token, 'GET', '/customers')).status).toBe(200)
+    }
+    const names = (await rawFor(A.id).query('customers', {})).rows.map((r) => r['name'])
+    expect(names).toContain('By Session')
+    expect(names).not.toContain('Smuggled')
+    // and the other way round: what the token was told is not the session's
+    expect((await cachedCall(P.bob.session, 'POST', '/customers', { name: 'By Session 2' })).status).toBe(201)
+  })
+
+  it('iam verifies tokens for auth-service only (IAM_VERIFY_CALLERS): another service is refused', async () => {
+    const svc = (await auth('POST', '/service-token', { body: { client_id: 'customers', client_secret: CLIENT_SECRETS.customers } })).body['token']
+    const tok = (await iam('POST', '/tokens', { token: P.ada.session, body: { name: 'verify-probe', type: 'user' } })).body['secret']
+    expect((await call('iam.test', 'POST', '/_/tokens/verify', { token: svc, body: { token: tok } })).status).toBe(403)
+    // …while the exchange, which is auth-service asking, works throughout this run
+    expect((await auth('POST', '/exchange-key', { body: { token: tok } })).status).toBe(200)
+  })
+
+  it('the first-hop rule held for the whole run', () => {
+    expect(bwtOnward).toEqual([])
   })
 })

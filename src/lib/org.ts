@@ -1,5 +1,6 @@
 import type { MiddlewareHandler } from 'hono'
 import { signHs256Jwt } from '@baseworks/auth/jwt'
+import { credentialKey } from '@baseworks/auth/principal'
 import { can, type PermissionSet } from '@baseworks/core/permissions'
 import { createOrgClient, permissionReader } from '@baseworks/org'
 
@@ -38,8 +39,12 @@ export const CUSTOMERS_ACTIONS = {
 export type CustomersAction = keyof typeof CUSTOMERS_ACTIONS
 
 export interface OrgAccess {
-  /** What this person may do with this service's actions in one organization. */
-  permissions(bearer: string, orgId: string, userId: string): Promise<PermissionSet>
+  /**
+   * What this caller may do with this service's actions in one organization.
+   * `credential` says whose answer it is (`credentialKey(principal)`): a
+   * session and a read-only token of the same person must not share one.
+   */
+  permissions(bearer: string, orgId: string, credential: string): Promise<PermissionSet>
   /** Tell org-service what the actions ask for. Throws when it is refused. */
   register(): Promise<void>
 }
@@ -73,8 +78,8 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
   }
 
   return {
-    permissions(bearer, orgId, userId) {
-      return remembered.read(`${userId}\u0000${orgId}`, () =>
+    permissions(bearer, orgId, credential) {
+      return remembered.read(`${credential}\u0000${orgId}`, () =>
         client(bearer).permissions({ app: CUSTOMERS_APP, scopeId: orgId }))
     },
     async register() {
@@ -100,10 +105,11 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
 export function permit(org: OrgAccess, action: CustomersAction): MiddlewareHandler {
   return async (c, next) => {
     if (c.get('orgRole') === 'service') return next()
-    const auth = c.get('auth') as { userId: string }
+    const auth = c.get('auth') as { principal: Parameters<typeof credentialKey>[0] }
     let set: PermissionSet
     try {
-      set = await org.permissions(c.get('bearer'), c.get('orgId'), auth.userId)
+      // The memory is the credential's, not the person's.
+      set = await org.permissions(c.get('bearer'), c.get('orgId'), credentialKey(auth.principal))
     } catch (e) {
       // Cannot ask is not "yes".
       return c.json({ error: 'authz_unavailable', message: (e as Error).message }, 502)
