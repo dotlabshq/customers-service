@@ -7,6 +7,11 @@ via org-service (the PDP).
 - **Client / CLI**: [`@baseworks/customers`](./clients/ts) (published to npm).
 - **Runtime**: Hono + `@baseworks/sdk` (`createEnv`) over one shared foldbase.
 
+**In the local realm:** port 3008, published by the gateway at `/v1/customers`.
+From the workspace root: `just start customers` · `just logs customers` · `just restart customers`.
+See the workspace [README](../../README.md) for the whole map and
+[AGENTS.md](../../AGENTS.md) for the rules every service here follows.
+
 ## Surfaces
 
 The mounts follow workspace ADR 0003:
