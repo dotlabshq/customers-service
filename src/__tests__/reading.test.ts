@@ -3,6 +3,7 @@
  * directory without skipping or repeating, and the feed of what changed.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { FoldBase } from '@baseworks/foldbase'
 import { bootTestFoldBase, fakeOrgService, makeTestApp, newOrgId, type TestFoldBase } from './setup.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
@@ -73,29 +74,84 @@ describe('search', () => {
 })
 
 describe('a cursor walks the whole directory', () => {
-  it('page by page, newest first, each record once, and ends with null', async () => {
+  type Row = Customer & { created_at: number }
+  const walk = async (limit: number, extra = ''): Promise<Row[]> => {
+    const seen: Row[] = []
+    let cursor: string | null = null
+    for (let pages = 0; pages < 200; pages++) {
+      const p: { customers: Row[]; next_cursor: string | null } = await json(await app.get(`/api/customers?limit=${limit}${extra}${cursor ? `&cursor=${cursor}` : ''}`))
+      expect(p.customers.length).toBeLessThanOrEqual(limit)
+      seen.push(...p.customers)
+      cursor = p.next_cursor
+      if (!cursor) return seen
+    }
+    throw new Error('the walk did not end')
+  }
+  /** What the API promises: newest first by created_at, ties in one stable order (id, descending). */
+  const inOrder = (rows: Row[]) => {
+    for (let i = 1; i < rows.length; i++) {
+      const a = rows[i - 1]!, b = rows[i]!
+      expect(a.created_at > b.created_at || (a.created_at === b.created_at && a.id > b.id), `${a.id}@${a.created_at} before ${b.id}@${b.created_at}`).toBe(true)
+    }
+  }
+
+  /** A customer as an older or a faster writer would leave it: the time is the caller's. */
+  const appendAt = async (id: string, name: string, at: number) => {
+    await new FoldBase({ baseUrl: fb.base, token: fb.svcToken, tenant: orgId }).append(id, 0, [{
+      type: 'CustomerCreated', streamId: id, actor: 'u',
+      payload: { externalId: '', name, email: '', phone: '', taxId: '', currency: '', address: '{}', metadata: '{}', shortId: `s${id.slice(-6)}`, at },
+    }], { streamType: 'customer' })
+  }
+
+  it('page by page, each record once, newest first, and ends with null', async () => {
     const made: string[] = []
     for (let i = 0; i < 7; i++) made.push((await make({ name: `C${i}` })).id)
-    const seen: string[] = []
-    let cursor: string | null = null
-    let pages = 0
-    do {
-      const p: Page = await page(`?limit=3${cursor ? `&cursor=${cursor}` : ''}`)
-      seen.push(...p.customers.map((c) => c.id))
-      cursor = p.next_cursor
-      pages++
-    } while (cursor)
-    expect(pages).toBe(3)
-    expect(seen).toEqual([...made].reverse())
+    const seen = await walk(3)
+    expect(seen.map((c) => c.id).sort()).toEqual([...made].sort())
+    expect(new Set(seen.map((c) => c.id)).size).toBe(7)
+    inOrder(seen)
+    expect((await page('?limit=3')).customers).toHaveLength(3)
   })
 
-  it('a record added mid-walk does not shift the pages', async () => {
-    for (let i = 0; i < 4; i++) await make({ name: `C${i}` })
+  it('records made in the same millisecond are neither skipped nor repeated, whatever the page size', async () => {
+    const ids = Array.from({ length: 23 }, (_, i) => `same-ms-${String(i).padStart(2, '0')}-${Math.random().toString(36).slice(2, 8)}`)
+    // 23 records at ONE instant, and 4 more at two other instants either side of it
+    for (const id of ids) await appendAt(id, id, 1_700_000_000_000)
+    const older = ['older-a', 'older-b'].map((n) => `${n}-${Math.random().toString(36).slice(2, 8)}`)
+    const newer = ['newer-a', 'newer-b'].map((n) => `${n}-${Math.random().toString(36).slice(2, 8)}`)
+    for (const id of older) await appendAt(id, id, 1_699_999_999_000)
+    for (const id of newer) await appendAt(id, id, 1_700_000_001_000)
+    const all = [...ids, ...older, ...newer]
+    for (const limit of [1, 2, 3, 4, 5, 7, 10, 23, 26, 27, 28, 100]) {
+      const seen = await walk(limit)
+      expect(new Set(seen.map((c) => c.id)).size, `limit ${limit}: no repeats`).toBe(seen.length)
+      expect(seen.map((c) => c.id).sort(), `limit ${limit}: nothing skipped`).toEqual([...all].sort())
+      inOrder(seen)
+      // the two instants either side bracket the tied ones
+      expect(seen.slice(0, 2).map((c) => c.id).sort()).toEqual([...newer].sort())
+      expect(seen.slice(-2).map((c) => c.id).sort()).toEqual([...older].sort())
+    }
+  })
+
+  it('and with a filter that lets only some of the tied records through', async () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `tied-${String(i).padStart(2, '0')}-${Math.random().toString(36).slice(2, 8)}`)
+    for (const [i, id] of ids.entries()) await appendAt(id, i % 2 ? `odd ${id}` : `even ${id}`, 1_700_000_000_000)
+    const seen = await walk(2, '&q=odd')
+    expect(seen.map((c) => c.id).sort()).toEqual(ids.filter((_, i) => i % 2).sort())
+    inOrder(seen)
+  })
+
+  it('a record added mid-walk neither shifts nor repeats the ones already there', async () => {
+    const original: string[] = []
+    for (let i = 0; i < 4; i++) original.push((await make({ name: `C${i}` })).id)
     const first = await page('?limit=2')
-    await make({ name: 'Late' })
+    const late = await make({ name: 'Late' })
     const second = await page(`?limit=2&cursor=${first.next_cursor}`)
-    expect([...first.customers, ...second.customers].map((c) => c.name)).toEqual(['C3', 'C2', 'C1', 'C0'])
-    expect(second.next_cursor).toBeNull()
+    const ids = [...first.customers, ...second.customers].map((c) => c.id)
+    // every record that was there is seen exactly once; the late one may or may not be (it depends on where it sorts), and never twice
+    expect(new Set(ids).size).toBe(ids.length)
+    for (const id of original) expect(ids.filter((x) => x === id)).toHaveLength(1)
+    expect(ids.filter((x) => x === late.id).length).toBeLessThanOrEqual(1)
   })
 
   it('a full last page still ends, and a cursor nobody gave is 400', async () => {
