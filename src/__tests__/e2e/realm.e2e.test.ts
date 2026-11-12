@@ -702,3 +702,44 @@ describe('15. what the first run showed, now refused', () => {
     expect(bwtOnward).toEqual([])
   })
 })
+
+// ── 16 ────────────────────────────────────────────────────────────────────────
+
+describe('16. a person removes their account, and their agent goes with them', () => {
+  it('the agent wrote a customer; after the removal its next write is 401, and the person is in no organization', async () => {
+    const frank = await signIn('frank')
+    // a member of acme, so the agent has something to write into
+    expect((await org('POST', '/orgs/acme/members', { token: P.ada.session, body: { user_id: frank.id, role: 'member' } })).status).toBe(201)
+    const ag = (await iam('POST', '/agents', { token: frank.session, body: { name: 'scribe' } })).body['agent']
+    const tok = await iam('POST', `/agents/${ag.id}/tokens`, { token: frank.session, body: { name: 't', access: 'write', org_id: A.id } })
+    const secret = tok.body['secret'] as string
+    expect((await cust('POST', '/customers', { token: secret, org: 'acme', body: { name: 'Scribe Co' } })).status).toBe(201)
+
+    const removed = await iam('DELETE', '/me', { token: frank.session })
+    expect(removed.status).toBe(200)
+
+    // the agent is nobody now: auth-service's exchange asks iam, which says no
+    for (const [where, res] of [
+      ['customers', await cust('POST', '/customers', { token: secret, org: 'acme', body: { name: 'After' } })],
+      ['iam', await iam('GET', '/me', { token: secret })],
+      ['auth', await auth('POST', '/exchange-key', { body: { token: secret } })],
+    ] as const) expect(res.status, where).toBe(401)
+    expect((await rawFor(A.id).query('customers', {})).rows.map((r) => r['name'])).not.toContain('After')
+
+    // the person: old session refused by iam, no longer a member of anything, handle and id still resolve
+    const again = await iam('GET', '/me', { token: frank.session })
+    expect(again.status).toBe(401)
+    expect(again.body['error']).toBe('account_removed')
+    const members = (await org('GET', '/orgs/acme/members', { token: P.ada.session })).body['members'] as Array<{ user_id: string }>
+    expect(members.map((m) => m.user_id)).not.toContain(frank.id)
+    const svc = await auth('POST', '/service-token', { body: { client_id: 'auth-service', client_secret: CLIENT_SECRETS['auth-service'] } })
+    const gone = await call('iam.test', 'GET', `/api/users/lookup?id=${frank.id}`, { token: svc.body['token'] })
+    expect(gone.body['user']).toEqual({ id: frank.id, name: null, email: null, handle: 'frank', state: 'removed' })
+
+    // what was written says who: the agent's removal by frank's session, the memberships by iam
+    const iamEvents = (await rawFor('iam').readAll({ limit: 10_000 })) as unknown as Array<{ type: string; actor: string; streamId: string; payload: Record<string, unknown> }>
+    expect(iamEvents.find((e) => e.type === 'AgentRemoved' && e.streamId === ag.id)).toMatchObject({ actor: `user:${frank.id}`, payload: { reason: 'owner_removed' } })
+    const orgEvents = (await rawFor('org').readAll({ limit: 10_000 })) as unknown as Array<{ type: string; actor: string; payload: Record<string, unknown> }>
+    expect(orgEvents.find((e) => e.type === 'MemberRemoved' && e.payload['reason'] === 'account_removed')).toMatchObject({ actor: 'service:iam' })
+  })
+})
