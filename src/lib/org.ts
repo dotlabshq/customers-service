@@ -47,6 +47,8 @@ export interface OrgAccess {
   permissions(bearer: string, orgId: string, credential: string): Promise<PermissionSet>
   /** Tell org-service what the actions ask for. Throws when it is refused. */
   register(): Promise<void>
+  /** This service's own identity token, for the calls it makes as itself (registering with org and webhooks). */
+  ownToken(): Promise<string | null>
 }
 
 type Env = Record<string, string | undefined>
@@ -91,6 +93,7 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
         actions: CUSTOMERS_ACTIONS,
       } as never)
     },
+    ownToken,
   }
 }
 

@@ -11,6 +11,7 @@ export default defineConfig({
     '@baseworks/auth',
     '@baseworks/core',
     '@baseworks/customers',
+    '@baseworks/webhooks',
     '@baseworks/org',
     '@baseworks/sdk',
     '@baseworks/foldbase',

@@ -1,6 +1,6 @@
 {
   "name": "@baseworks/customers",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Customers capability: typed HTTP client, event catalog, projections, and CLI plugin for customers-service. Contract-first, versioned with the service.",
   "type": "module",
   "publishConfig": {
@@ -11,7 +11,8 @@
     "./events": "./dist/events.js",
     "./projections": "./dist/projections.js",
     "./cli": "./dist/cli.js",
-    "./graphql": "./dist/graphql.js"
+    "./graphql": "./dist/graphql.js",
+    "./webhooks": "./dist/webhooks.js"
   },
   "files": [
     "dist",
@@ -26,6 +27,7 @@
   "dependencies": {
     "@baseworks/cli": "^0.2.0",
     "@baseworks/foldbase": "workspace:*",
+    "@baseworks/webhooks": "workspace:*",
     "commander": "^15.0.0",
     "zod": "^3.25.76"
   },

@@ -167,6 +167,26 @@ person is refused everything**, so in a realm on ES256 the service needs its
 own client at auth-service (see Env). A **service token** acts as itself and is
 not asked about; which services may do what is not narrowed yet.
 
+## Webhooks (0.8.0)
+
+Which events leave the realm as webhooks is declared in
+`@baseworks/customers/webhooks` (`CUSTOMERS_WEBHOOKS`, workspace ADR 0005)
+and registered with webhooks-service at boot, as this service, when
+`WEBHOOKS_SERVICE_URL` is set. This service sends nothing itself:
+webhooks-service follows foldbase and shapes each payload from the row.
+
+| Type | From | Payload |
+|---|---|---|
+| `customer.created`, `customer.updated`, `customer.restored` | `CustomerCreated`, `CustomerUpdated`, `CustomerRestored` | the customer as `read_customers` holds it: `short_id`, `external_id`, `kind`, `roles`, `name`, `email`, `phone`, `tax_id`, `website`, `currency`, `address`, `created_at`, `updated_at` |
+| `customer.archived` | `CustomerArchived` | its id only (the row is gone) |
+| `customer_link.created`, `customer_link.updated` | `LinkCreated`, `LinkRetitled` | `person_id`, `company_id`, `title`, `created_at`, `updated_at` |
+| `customer_link.removed` | `LinkRemoved` | its id only |
+
+Reading any of them needs `customer.read`. `metadata` and `locked` are left
+out on purpose; a column added to the table later stays in until it is
+named in the catalog. The suite checks the catalog against the events, so a
+renamed event fails here.
+
 ## The org is resolved, not taken at its word
 
 `X-Org-Id` may name an organization by id, slug or short id (ADR-042 §3) — a

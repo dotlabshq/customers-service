@@ -1,6 +1,6 @@
 {
   "name": "@dotlabshq/customers-service",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -16,7 +16,8 @@
     "@baseworks/customers": "workspace:*",
     "@baseworks/foldbase": "workspace:*",
     "@baseworks/org": "workspace:*",
-    "@baseworks/sdk": "workspace:*"
+    "@baseworks/sdk": "workspace:*",
+    "@baseworks/webhooks": "workspace:*"
   },
   "devDependencies": {
     "@baseworks/auth": "workspace:*",

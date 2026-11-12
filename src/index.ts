@@ -3,6 +3,8 @@ import { Hono } from 'hono'
 import { logger } from 'hono/logger'
 import { createEnv } from '@baseworks/sdk'
 import { createApp, registerDefinitions } from './app.js'
+import { keepRegistering } from '@baseworks/webhooks/catalog'
+import { CUSTOMERS_WEBHOOKS } from '@baseworks/customers/webhooks'
 import { orgAccess, registerWithOrg } from './lib/org.js'
 
 const env = createEnv()
@@ -29,6 +31,21 @@ root.use('*', logger())
 const org = orgAccess(orgBaseUrl)
 root.route('/', createApp(fb, orgBaseUrl, { org }))
 void registerWithOrg(org)
+
+// Which events leave the realm as webhooks (workspace ADR 0005): declared in
+// @baseworks/customers/webhooks and told to webhooks-service, as this service,
+// in the background. A realm without webhooks-service leaves it unset.
+const webhooksUrl = process.env['WEBHOOKS_SERVICE_URL']
+if (webhooksUrl) {
+  keepRegistering(CUSTOMERS_WEBHOOKS, {
+    baseUrl: webhooksUrl,
+    token: async () => {
+      const t = await org.ownToken()
+      if (!t) throw new Error('customers-service has no service identity')
+      return t
+    },
+  })
+}
 
 const port = Number(env.var('PORT') ?? 3000)
 serve({ fetch: root.fetch, port }, () => {
