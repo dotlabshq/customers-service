@@ -220,7 +220,7 @@ describe('1. boot: the manifest, and what happens before it', () => {
     })
     expect(reg.status).toBe(201)
     // the registration was written by org-service under the service's name
-    expect((await rawFor('org').readAll({ limit: 10_000 })).some((e) => e.type === 'AppRegistered' && e.actor === 'e2eapp')).toBe(true)
+    expect((await rawFor('org').readAll({ limit: 10_000 })).some((e) => e.type === 'AppRegistered' && e.actor === 'service:e2eapp')).toBe(true)
   })
 })
 
@@ -586,35 +586,48 @@ describe('13. garbage is 401 everywhere', () => {
 
 // ── 14 ────────────────────────────────────────────────────────────────────────
 
-describe('14. who the events say wrote them, today', () => {
-  it('records what the customer events carry for a person, an agent and a machine', async () => {
+describe('14. who the events say wrote them', () => {
+  it('the actor and the audit envelope of the customer events: a person, the same person by token, an agent, a machine', async () => {
     // a write-capable key, so a machine writes something
     const key = await iam('POST', '/orgs/acme/keys', { token: P.dan.session, body: { name: 'ci-write', role: 'member', access: 'write' } })
     expect((await cust('POST', '/customers', { token: key.body['secret'], org: 'acme', body: { name: 'Machine Co' } })).status).toBe(201)
     // a fresh agent of bob's writes one too (the first agent has been handed around)
     const ag = (await iam('POST', '/agents', { token: P.bob.session, body: { name: 'writer' } })).body['agent']
-    const agSecret = (await iam('POST', `/agents/${ag.id}/tokens`, { token: P.bob.session, body: { name: 't', access: 'write', org_id: A.id } })).body['secret']
-    expect((await cust('POST', '/customers', { token: agSecret, org: 'acme', body: { name: 'Agent Co' } })).status).toBe(201)
+    const agToken = await iam('POST', `/agents/${ag.id}/tokens`, { token: P.bob.session, body: { name: 't', access: 'write', org_id: A.id } })
+    expect((await cust('POST', '/customers', { token: agToken.body['secret'], org: 'acme', body: { name: 'Agent Co' } })).status).toBe(201)
 
-    const events = (await rawFor(A.id).readAll({ limit: 10_000 })).filter((e) => e.type === 'CustomerCreated')
-    const byName = (name: string) => events.find((e) => (e.payload as { name: string }).name === name)!
-    const actors = {
-      person: byName('Acme Ltd').actor,                 // ada, signed in
-      personThroughToken: byName('Beta GmbH').actor,    // bob, through a write API token
-      agent: byName('Agent Co').actor,
-      machine: byName('Machine Co').actor,
+    type Ev = { type: string; actor: string; correlationId?: string; payload: { name: string }; metadata?: { audit?: Record<string, unknown> } }
+    const events = ((await rawFor(A.id).readAll({ limit: 10_000 })) as unknown as Ev[]).filter((e) => e.type === 'CustomerCreated')
+    const byName = (name: string) => events.find((e) => e.payload.name === name)!
+    // The request id is minted per request; what it must be is the event's own correlation id.
+    const envelope = (ev: Ev, want: Record<string, unknown>) => {
+      expect(ev.correlationId).toMatch(/^[0-9a-f-]{36}$/)
+      expect(ev.metadata?.audit).toEqual({ ...want, client: 'api', org_id: A.id, request_id: ev.correlationId })
     }
-    // STEP 5 CHANGES THESE. Services still write `auth.userId`, so an agent is recorded by its own id
-    // and a machine by its key's id: no `agent:writer@bob`, no `machine:ci-write@…`, no `on_behalf_of`.
-    // When services move to the audit envelope, this is the assertion that has to change.
-    expect(actors.person).toBe(P.ada.id)
-    expect(actors.personThroughToken).toBe(P.bob.id)
-    expect(actors.agent).toBe(ag.id)
-    expect(actors.machine).toBe(key.body['token'].id)
-    console.info(`[e2e] customer-event actors today: ${JSON.stringify(actors)}`)
-    process.stdout.write(`[e2e] customer-event actors today: ${JSON.stringify({ ...actors, personIs: 'user id', agentIs: 'agent id', machineIs: 'key id' })}\n`)
-    // the metadata audit envelope is not there yet either
-    expect(Object.keys((byName('Agent Co') as { metadata?: Record<string, unknown> }).metadata ?? {})).not.toContain('audit')
+
+    const person = byName('Acme Ltd')
+    expect(person.actor).toBe(`user:${P.ada.id}`)
+    envelope(person, { kind: 'human', actor: `user:${P.ada.id}`, actor_id: P.ada.id, via: 'session' })
+
+    const throughToken = byName('Beta GmbH')
+    expect(throughToken.actor).toBe(`user:${P.bob.id}`)
+    envelope(throughToken, { kind: 'human', actor: `user:${P.bob.id}`, actor_id: P.bob.id, via: 'token', credential_id: rwToken.id })
+
+    const agent = byName('Agent Co')
+    expect(agent.actor).toBe(`agent:writer@${P.bob.handle}`)
+    envelope(agent, {
+      kind: 'agent', actor: `agent:writer@${P.bob.handle}`, actor_id: ag.id, via: 'token',
+      on_behalf_of: `user:${P.bob.id}`, credential_id: agToken.body['token'].id,
+    })
+
+    const machine = byName('Machine Co')
+    expect(machine.actor).toBe(`machine:ci-write@${A.id}`)
+    envelope(machine, { kind: 'machine', actor: `machine:ci-write@${A.id}`, actor_id: key.body['token'].id, via: 'key', credential_id: key.body['token'].id })
+
+    // The same four, as /changes tells a follower.
+    const feed = (await cust('GET', '/changes', { token: P.ada.session, org: 'acme' })).body['changes'] as Array<{ actor: string; id: string }>
+    expect(feed.filter((c) => c.actor.startsWith('agent:')).map((c) => c.actor)).toContain(`agent:writer@${P.bob.handle}`)
+    process.stdout.write(`[e2e] customer-event actors: ${JSON.stringify({ person: person.actor, token: throughToken.actor, agent: agent.actor, machine: machine.actor })}\n`)
   })
 })
 

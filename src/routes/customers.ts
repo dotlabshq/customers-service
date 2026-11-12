@@ -3,7 +3,7 @@ import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { CUSTOMER_KINDS, CUSTOMER_ROLES, LOCKABLE_FIELDS } from '@baseworks/customers/events'
 import { requireOrg } from '@baseworks/org/hono'
-import { requireAuth } from '../lib/auth.js'
+import { auditOf, requireAuth } from '../lib/auth.js'
 import { permit, type OrgAccess } from '../lib/org.js'
 import { StoreError, type Store } from '../store.js'
 
@@ -84,7 +84,7 @@ function fail(err: unknown): never {
  * (workspace ADR 0003), so the service never encodes where it is published.
  *
  * Every request is:
- *   1. authenticated (identity JWT → userId), then
+ *   1. authenticated (identity JWT → user_id), then
  *   2. bound to an org via `X-Org-Id`, whose membership is verified against
  *      org-service by forwarding the caller's token. The org id is the
  *      foldbase tenant. Then
@@ -99,11 +99,10 @@ export function customersRouter(store: Store, orgBaseUrl: string, org: OrgAccess
   // Which org this request is for: `X-Org-Id` resolved through the PDP to
   // the canonical id, membership checked, a narrowed token held to its org.
   // The same middleware every service in the realm uses (@baseworks/org/hono);
-  // what it stores as `orgId` is the storage tenant.
-  app.use('*', requireOrg({ baseUrl: orgBaseUrl }))
+  // what it stores as `org_id` is the storage tenant.
+  app.use('*', requireOrg({ base_url: orgBaseUrl }))
 
-  const orgOf = (c: { get: (k: string) => unknown }) => c.get('orgId') as string
-  const actorOf = (c: { get: (k: string) => unknown }) => (c.get('auth') as { userId: string }).userId
+  const orgOf = (c: { get: (k: string) => unknown }) => c.get('org_id') as string
 
   app.get('/customers', permit(org, 'customer.read'), async (c) => {
     const orgId = orgOf(c)
@@ -160,7 +159,7 @@ export function customersRouter(store: Store, orgBaseUrl: string, org: OrgAccess
   })
 
   app.post('/customers', permit(org, 'customer.write'), body(CreateSchema), async (c) => {
-    const customer = await store.createCustomer(orgOf(c), c.req.valid('json'), actorOf(c)).catch(fail)
+    const customer = await store.createCustomer(orgOf(c), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ customer }, 201)
   })
 
@@ -168,21 +167,21 @@ export function customersRouter(store: Store, orgBaseUrl: string, org: OrgAccess
     const patch = c.req.valid('json')
     // A lock is a person saying "leave this as I set it". A service cannot say
     // that, and cannot take it back.
-    if ((patch.lock?.length || patch.unlock?.length) && c.get('orgRole') === 'service') {
+    if ((patch.lock?.length || patch.unlock?.length) && c.get('org_role') === 'service') {
       return c.json({ error: 'person_only', message: 'Only a person locks or unlocks a field' }, 403)
     }
-    const { customer, skipped_fields } = await store.updateCustomer(orgOf(c), c.req.param('ref'), patch, actorOf(c)).catch(fail)
+    const { customer, skipped_fields } = await store.updateCustomer(orgOf(c), c.req.param('ref'), patch, auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ customer, skipped_fields })
   })
 
   app.delete('/customers/:ref', permit(org, 'customer.archive'), async (c) => {
-    await store.archiveCustomer(orgOf(c), c.req.param('ref'), actorOf(c)).catch(fail)
+    await store.archiveCustomer(orgOf(c), c.req.param('ref'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.body(null, 204)
   })
 
   // Bring an archived record back. By id: an archived record has no other handle.
   app.post('/customers/:id/restore', permit(org, 'customer.archive'), async (c) => {
-    const customer = await store.restoreCustomer(orgOf(c), c.req.param('id'), actorOf(c)).catch(fail)
+    const customer = await store.restoreCustomer(orgOf(c), c.req.param('id'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ customer })
   })
 
@@ -196,7 +195,7 @@ export function customersRouter(store: Store, orgBaseUrl: string, org: OrgAccess
     permit(org, 'customer.write'),
     zValidator('json', z.object({ to: z.string().min(1), title: z.string().max(120).optional() })),
     async (c) => {
-      const link = await store.addLink(orgOf(c), c.req.param('ref'), c.req.valid('json'), actorOf(c)).catch(fail)
+      const link = await store.addLink(orgOf(c), c.req.param('ref'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
       return c.json({ link }, 201)
     },
   )
@@ -207,14 +206,14 @@ export function customersRouter(store: Store, orgBaseUrl: string, org: OrgAccess
     zValidator('json', z.object({ title: z.string().max(120) })),
     async (c) => {
       const link = await store
-        .retitleLink(orgOf(c), c.req.param('ref'), c.req.param('linkId'), c.req.valid('json').title, actorOf(c))
+        .retitleLink(orgOf(c), c.req.param('ref'), c.req.param('linkId'), c.req.valid('json').title, auditOf(c, { org_id: orgOf(c) }))
         .catch(fail)
       return c.json({ link })
     },
   )
 
   app.delete('/customers/:ref/links/:linkId', permit(org, 'customer.write'), async (c) => {
-    await store.removeLink(orgOf(c), c.req.param('ref'), c.req.param('linkId'), actorOf(c)).catch(fail)
+    await store.removeLink(orgOf(c), c.req.param('ref'), c.req.param('linkId'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.body(null, 204)
   })
 

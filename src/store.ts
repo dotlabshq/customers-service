@@ -1,4 +1,5 @@
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
+import type { EmitAudit } from '@baseworks/auth/principal'
 import { CustomerEvents, LinkEvents, LOCKABLE_FIELDS } from '@baseworks/customers/events'
 import type {
   Customer,
@@ -25,6 +26,13 @@ import { generateShortId } from '@baseworks/core'
  * as the service's own `admin` identity; route handlers enforce end-user scoping
  * (the org membership check).
  */
+
+/**
+ * Who caused a write, and the request it belongs to: `auditOf(c, { org_id })`
+ * from `@baseworks/auth/hono` in a route. Every store function that writes
+ * takes one; none invents an actor (workspace ADR 0004 §6).
+ */
+export type Audit = EmitAudit
 
 export class StoreError extends Error {
   constructor(
@@ -109,14 +117,30 @@ function toCustomer(r: CustomerRow): Customer {
   }
 }
 
+/**
+ * A raw event payload with its field names in snake_case. Events written
+ * before 0.7.0 say `externalId`, `taxId`, `shortId`, `createdAt`; newer ones say
+ * `external_id`, … History is not rewritten, so whatever reads a payload
+ * itself reads both. Where a payload says both, the snake_case one is the one.
+ */
+export function snake(payload: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(payload)) {
+    const key = k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)
+    if (key !== k && key in payload) continue
+    out[key] = v
+  }
+  return out
+}
+
 /** The event payload that says everything a row says. */
 function snapshotOf(r: CustomerRow) {
   return {
-    externalId: r.external_id,
+    external_id: r.external_id,
     name: r.name,
     email: r.email,
     phone: r.phone,
-    taxId: r.tax_id,
+    tax_id: r.tax_id,
     currency: r.currency,
     address: r.address,
     metadata: r.metadata,
@@ -226,7 +250,7 @@ export function createStore(fb: FoldBase) {
     return res.rows[0] ? toCustomer(res.rows[0]) : null
   }
 
-  async function createCustomer(orgId: string, input: CreateCustomerInput, actor: string): Promise<Customer> {
+  async function createCustomer(orgId: string, input: CreateCustomerInput, audit: Audit): Promise<Customer> {
     const { customers } = scoped(orgId)
     if (input.external_id) {
       const dup = await getByExternalId(orgId, input.external_id)
@@ -235,11 +259,11 @@ export function createStore(fb: FoldBase) {
     const id = CustomerEvents.newId()
     const now = Date.now()
     await customers.emit(id, 0, 'CustomerCreated', {
-      externalId: input.external_id ?? '',
+      external_id: input.external_id ?? '',
       name: input.name,
       email: input.email ?? '',
       phone: input.phone ?? '',
-      taxId: input.tax_id ?? '',
+      tax_id: input.tax_id ?? '',
       currency: input.currency ?? '',
       address: input.address ? JSON.stringify(input.address) : '{}',
       metadata: input.metadata ? JSON.stringify(input.metadata) : '{}',
@@ -247,19 +271,19 @@ export function createStore(fb: FoldBase) {
       roles: encodeRoles(input.roles?.length ? input.roles : ['customer']),
       website: input.website ?? '',
       locked: '[]',
-      shortId: generateShortId(),
+      short_id: generateShortId(),
       at: now,
-    }, { actor })
+    }, audit)
     return (await getCustomer(orgId, id))!
   }
 
   /**
    * Change a record. A field a person has locked is left as it is and named in
-   * `skippedFields`; the rest of the write goes through. `unlock` is applied
+   * `skipped_fields`; the rest of the write goes through. `unlock` is applied
    * before the write and `lock` after it, so "unlock and change" and "set and
    * lock" are each one request.
    */
-  async function updateCustomer(orgId: string, ref: string, patch: UpdateCustomerInput, actor: string): Promise<UpdateResult> {
+  async function updateCustomer(orgId: string, ref: string, patch: UpdateCustomerInput, audit: Audit): Promise<UpdateResult> {
     const row = await rowByRef(orgId, ref)
     if (!row) throw new StoreError(404, 'not_found')
     const { customers, version } = scoped(orgId)
@@ -286,11 +310,11 @@ export function createStore(fb: FoldBase) {
 
     const before = snapshotOf(row)
     const after = {
-      externalId: patch.external_id ?? row.external_id,
+      external_id: patch.external_id ?? row.external_id,
       name: take('name') ?? row.name,
       email: take('email') ?? row.email,
       phone: take('phone') ?? row.phone,
-      taxId: take('tax_id') ?? row.tax_id,
+      tax_id: take('tax_id') ?? row.tax_id,
       currency: take('currency') ?? row.currency,
       address: address ? JSON.stringify(address) : row.address,
       metadata: JSON.stringify(mergedMeta),
@@ -302,17 +326,17 @@ export function createStore(fb: FoldBase) {
     // A write that only named locked fields changes nothing, and says so.
     const changed = (Object.keys(after) as Array<keyof typeof after>).some((k) => after[k] !== before[k])
     if (changed) {
-      await customers.emit(row.id, expected, 'CustomerUpdated', { ...after, at: Date.now() }, { actor }).catch(onConflict)
+      await customers.emit(row.id, expected, 'CustomerUpdated', { ...after, at: Date.now() }, audit).catch(onConflict)
     }
     return { customer: (await getCustomer(orgId, row.id))!, skipped_fields }
   }
 
-  async function archiveCustomer(orgId: string, ref: string, actor: string): Promise<void> {
+  async function archiveCustomer(orgId: string, ref: string, audit: Audit): Promise<void> {
     const row = await rowByRef(orgId, ref)
     if (!row) throw new StoreError(404, 'not_found')
     const { customers, version } = scoped(orgId)
     const expected = await version(row.id)
-    await customers.emit(row.id, expected, 'CustomerArchived', {}, { actor }).catch(onConflict)
+    await customers.emit(row.id, expected, 'CustomerArchived', {}, audit).catch(onConflict)
   }
 
   /**
@@ -320,7 +344,7 @@ export function createStore(fb: FoldBase) {
    * read from its own events and written back whole. By id only: an archived
    * record has no short id or external id to be found by.
    */
-  async function restoreCustomer(orgId: string, id: string, actor: string): Promise<Customer> {
+  async function restoreCustomer(orgId: string, id: string, audit: Audit): Promise<Customer> {
     const { customers, events } = scoped(orgId)
     let state: Record<string, unknown> | null = null
     let archived = false
@@ -333,8 +357,12 @@ export function createStore(fb: FoldBase) {
         at = e.version
         if (e.streamType !== 'customer') throw new StoreError(404, 'not_found')
         if (e.type === 'CustomerArchived') { archived = true; continue }
-        if (e.type === 'CustomerCreated') { createdAt = Number(e.payload['at']); shortId = String(e.payload['shortId']) }
-        state = { ...(state ?? {}), ...e.payload }
+        // Each payload in snake_case before it is merged: the stream may hold
+        // events of both spellings, and a later `externalId` must replace an
+        // earlier `external_id`, not sit beside it.
+        const payload = snake(e.payload)
+        if (e.type === 'CustomerCreated') { createdAt = Number(payload['at']); shortId = String(payload['short_id']) }
+        state = { ...(state ?? {}), ...payload }
         archived = false
       }
       if (page.length < 500) break
@@ -342,16 +370,16 @@ export function createStore(fb: FoldBase) {
     if (!state) throw new StoreError(404, 'not_found')
     if (!archived) throw new StoreError(409, 'not_archived', 'This record is not archived')
     const s = state as Record<string, string | undefined>
-    if (s['externalId']) {
-      const dup = await getByExternalId(orgId, s['externalId'])
-      if (dup) throw new StoreError(409, 'external_id_taken', `Another record now has external_id '${s['externalId']}'`)
+    if (s['external_id']) {
+      const dup = await getByExternalId(orgId, s['external_id'])
+      if (dup) throw new StoreError(409, 'external_id_taken', `Another record now has external_id '${s['external_id']}'`)
     }
     await customers.emit(id, at, 'CustomerRestored', {
-      externalId: s['externalId'] ?? '',
+      external_id: s['external_id'] ?? '',
       name: s['name'] ?? '',
       email: s['email'] ?? '',
       phone: s['phone'] ?? '',
-      taxId: s['taxId'] ?? '',
+      tax_id: s['tax_id'] ?? '',
       currency: s['currency'] ?? '',
       address: s['address'] ?? '{}',
       metadata: s['metadata'] ?? '{}',
@@ -359,10 +387,10 @@ export function createStore(fb: FoldBase) {
       roles: encodeRoles(decodeRoles(s['roles'])),
       website: s['website'] ?? '',
       locked: s['locked'] ?? '[]',
-      shortId,
-      createdAt,
+      short_id: shortId,
+      created_at: createdAt,
       at: Date.now(),
-    }, { actor }).catch(onConflict)
+    }, audit).catch(onConflict)
     return (await getCustomer(orgId, id))!
   }
 
@@ -394,7 +422,7 @@ export function createStore(fb: FoldBase) {
     return toLinks(orgId, res.rows)
   }
 
-  async function addLink(orgId: string, ref: string, input: { to: string; title?: string }, actor: string): Promise<CustomerLink> {
+  async function addLink(orgId: string, ref: string, input: { to: string; title?: string }, audit: Audit): Promise<CustomerLink> {
     const [a, b] = await Promise.all([rowByRef(orgId, ref), rowByRef(orgId, input.to)])
     if (!a) throw new StoreError(404, 'not_found')
     if (!b) throw new StoreError(404, 'link_target_not_found', `No record '${input.to}'`)
@@ -409,8 +437,8 @@ export function createStore(fb: FoldBase) {
     if (dup.rows[0]) throw new StoreError(409, 'link_exists', 'These two are already linked')
     const id = LinkEvents.newId()
     await links.emit(id, 0, 'LinkCreated', {
-      personId: person.id, companyId: company.id, title: input.title ?? '', at: Date.now(),
-    }, { actor })
+      person_id: person.id, company_id: company.id, title: input.title ?? '', at: Date.now(),
+    }, audit)
     return (await linkOf(orgId, a.id, id))!
   }
 
@@ -430,17 +458,17 @@ export function createStore(fb: FoldBase) {
     return row
   }
 
-  async function retitleLink(orgId: string, ref: string, linkId: string, title: string, actor: string): Promise<CustomerLink> {
+  async function retitleLink(orgId: string, ref: string, linkId: string, title: string, audit: Audit): Promise<CustomerLink> {
     const row = await ownLink(orgId, ref, linkId)
     const { links, version } = scoped(orgId)
-    await links.emit(linkId, await version(linkId), 'LinkRetitled', { title, at: Date.now() }, { actor }).catch(onConflict)
+    await links.emit(linkId, await version(linkId), 'LinkRetitled', { title, at: Date.now() }, audit).catch(onConflict)
     return (await linkOf(orgId, row.id, linkId))!
   }
 
-  async function removeLink(orgId: string, ref: string, linkId: string, actor: string): Promise<void> {
+  async function removeLink(orgId: string, ref: string, linkId: string, audit: Audit): Promise<void> {
     await ownLink(orgId, ref, linkId)
     const { links, version } = scoped(orgId)
-    await links.emit(linkId, await version(linkId), 'LinkRemoved', {}, { actor }).catch(onConflict)
+    await links.emit(linkId, await version(linkId), 'LinkRemoved', {}, audit).catch(onConflict)
   }
 
   return {

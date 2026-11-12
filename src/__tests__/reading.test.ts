@@ -174,7 +174,7 @@ describe('the change feed', () => {
     await app.patch(`/api/customers/${a.id}`, { name: 'Acme GmbH' })
     const first = await json<Changes>(await app.get('/api/changes'))
     expect(first.changes.map((c) => [c.type, c.id])).toEqual([['CustomerCreated', a.id], ['CustomerUpdated', a.id]])
-    expect(first.changes[0]).toMatchObject({ actor: 'user-test-001' })
+    expect(first.changes[0]).toMatchObject({ actor: 'user:user-test-001' })
     expect(first.changes[1]!.seq).toBeGreaterThan(first.changes[0]!.seq)
 
     // Nothing new: no changes, and the cursor stays where it was.

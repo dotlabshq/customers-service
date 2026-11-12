@@ -53,8 +53,8 @@ type Env = Record<string, string | undefined>
 
 export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: typeof fetch): OrgAccess {
   const ttl = Number(env['CUSTOMERS_PERMISSION_CACHE_SECONDS'] ?? 15)
-  const remembered = permissionReader({ ttlSeconds: Number.isFinite(ttl) ? ttl : 15 })
-  const client = (token: string) => createOrgClient({ baseUrl, token, ...(fetchImpl ? { fetch: fetchImpl } : {}) })
+  const remembered = permissionReader({ ttl_seconds: Number.isFinite(ttl) ? ttl : 15 })
+  const client = (token: string) => createOrgClient({ base_url: baseUrl, token, ...(fetchImpl ? { fetch: fetchImpl } : {}) })
   const doFetch = (...a: Parameters<typeof fetch>) => (fetchImpl ?? globalThis.fetch)(...a)
 
   /** This service's own identity, for the one call it makes as itself. */
@@ -80,7 +80,7 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
   return {
     permissions(bearer, orgId, credential) {
       return remembered.read(`${credential}\u0000${orgId}`, () =>
-        client(bearer).permissions({ app: CUSTOMERS_APP, scopeId: orgId }))
+        client(bearer).permissions({ app: CUSTOMERS_APP, scope_id: orgId }))
     },
     async register() {
       const token = await ownToken()
@@ -104,12 +104,12 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
  */
 export function permit(org: OrgAccess, action: CustomersAction): MiddlewareHandler {
   return async (c, next) => {
-    if (c.get('orgRole') === 'service') return next()
+    if (c.get('org_role') === 'service') return next()
     const auth = c.get('auth') as { principal: Parameters<typeof credentialKey>[0] }
     let set: PermissionSet
     try {
       // The memory is the credential's, not the person's.
-      set = await org.permissions(c.get('bearer'), c.get('orgId'), credentialKey(auth.principal))
+      set = await org.permissions(c.get('bearer'), c.get('org_id'), credentialKey(auth.principal))
     } catch (e) {
       // Cannot ask is not "yes".
       return c.json({ error: 'authz_unavailable', message: (e as Error).message }, 502)
@@ -125,7 +125,7 @@ export function permit(org: OrgAccess, action: CustomersAction): MiddlewareHandl
  * Register the actions with org-service, retrying while it is not up yet (a
  * realm starts in no fixed order). Never throws and never blocks the boot.
  */
-export async function registerWithOrg(access: OrgAccess, opts: { attempts?: number; delayMs?: number; log?: (m: string) => void } = {}): Promise<boolean> {
+export async function registerWithOrg(access: OrgAccess, opts: { attempts?: number; delay_ms?: number; log?: (m: string) => void } = {}): Promise<boolean> {
   const attempts = opts.attempts ?? 10
   const log = opts.log ?? ((m) => console.log(m))
   let last = ''
@@ -137,7 +137,7 @@ export async function registerWithOrg(access: OrgAccess, opts: { attempts?: numb
     } catch (err) {
       last = err instanceof Error ? err.message : String(err)
     }
-    if (i < attempts) await new Promise((r) => setTimeout(r, opts.delayMs ?? 3_000))
+    if (i < attempts) await new Promise((r) => setTimeout(r, opts.delay_ms ?? 3_000))
   }
   log(`customers-service: NOT registered with org-service after ${attempts} attempts (${last}); people are refused until a later start succeeds`)
   return false

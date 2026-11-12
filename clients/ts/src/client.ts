@@ -24,10 +24,14 @@ export type {
 
 export interface CustomersClientOptions {
   /** Base URL of customers-service (resolved by the SDK, e.g. CUSTOMERS_SERVICE_URL). */
-  baseUrl: string
+  base_url?: string
   /** Bearer token — the caller's identity JWT. */
   token?: string
   /** Active org id — sent as X-Org-Id (customers are org-scoped, tenant = org). */
+  org_id?: string
+  /** @deprecated Read `base_url`. Accepted until the last caller has moved. */
+  baseUrl?: string
+  /** @deprecated Read `org_id`. Accepted until the last caller has moved. */
   orgId?: string
   /** Injectable fetch (tests / non-global environments). */
   fetch?: typeof fetch
@@ -71,20 +75,23 @@ export class CustomersClient {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
   constructor(private readonly opts: CustomersClientOptions) {
-    this.baseUrl = opts.baseUrl.replace(/\/$/, '')
+    const base = opts.base_url ?? opts.baseUrl
+    if (!base) throw new Error('CustomersClient needs base_url')
+    this.baseUrl = base.replace(/\/$/, '')
     this.fetchImpl = opts.fetch ?? globalThis.fetch
   }
 
   /** Return a new client scoped to a different org. */
   withOrg(orgId: string): CustomersClient {
-    return new CustomersClient({ ...this.opts, orgId })
+    return new CustomersClient({ ...this.opts, org_id: orgId, orgId })
   }
 
   private headers(json: boolean, extra: Record<string, string> = {}): Record<string, string> {
     const h: Record<string, string> = {}
     if (json) h['Content-Type'] = 'application/json'
     if (this.opts.token) h['Authorization'] = `Bearer ${this.opts.token}`
-    if (this.opts.orgId) h['X-Org-Id'] = this.opts.orgId
+    const org = this.opts.org_id ?? this.opts.orgId // deprecated spelling, read until the last caller has moved
+    if (org) h['X-Org-Id'] = org
     return { ...h, ...extra }
   }
 

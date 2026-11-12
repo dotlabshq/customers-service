@@ -10,7 +10,10 @@ import { defineAggregate } from '@baseworks/foldbase'
  * (the service coalesces `undefined → ''`), keeping columns stable TEXT. JSON
  * blobs (`address`, `metadata`) are serialized strings, merged by the service
  * before emit. Timestamps are epoch millis carried in `at` so folds stay
- * deterministic. Tenant = org id (this data is genuinely per-org partitioned).
+ * deterministic. Payload fields are snake_case (0.6.0); events written before are
+ * camelCase (`externalId`, `taxId`, `shortId`, …) and stay so in the log: foldbase
+ * reads a snake_case path from a camelCase payload when the snake_case key is
+ * absent, so the projections fold both. Tenant = org id (this data is genuinely per-org partitioned).
  *
  * Fields added in 0.4.0 (`kind`, `roles`, `website`, `locked`) are absent from
  * older events; the read model holds NULL for them and the service reads that
@@ -27,11 +30,11 @@ export const CUSTOMER_ROLES = ['customer', 'supplier', 'employee', 'partner'] as
 export const LOCKABLE_FIELDS = ['name', 'email', 'phone', 'website', 'tax_id', 'currency', 'address'] as const
 
 const snapshot = {
-  externalId: z.string(), // the id in the user's own third-party system; '' if none
+  external_id: z.string(), // the id in the user's own third-party system; '' if none
   name: z.string().min(1),
   email: z.string(),
   phone: z.string(),
-  taxId: z.string(),
+  tax_id: z.string(),
   currency: z.string(), // ISO-4217 or ''
   address: z.string(), // JSON object, serialized ('{}' if none)
   metadata: z.string(), // JSON object, serialized
@@ -42,7 +45,7 @@ const snapshot = {
 }
 
 export const CustomerEvents = defineAggregate('customer', {
-  CustomerCreated: z.object({ ...snapshot, shortId: z.string().min(1), at: z.number().int() }),
+  CustomerCreated: z.object({ ...snapshot, short_id: z.string().min(1), at: z.number().int() }),
   CustomerUpdated: z.object({ ...snapshot, at: z.number().int() }),
   CustomerArchived: z.object({
     reason: z.string().optional(),
@@ -51,8 +54,8 @@ export const CustomerEvents = defineAggregate('customer', {
   // carries the whole record as it stood when it was archived.
   CustomerRestored: z.object({
     ...snapshot,
-    shortId: z.string().min(1),
-    createdAt: z.number().int(),
+    short_id: z.string().min(1),
+    created_at: z.number().int(),
     at: z.number().int(),
   }),
 })
@@ -64,8 +67,8 @@ export const CustomerEvents = defineAggregate('customer', {
  */
 export const LinkEvents = defineAggregate('customer_link', {
   LinkCreated: z.object({
-    personId: z.string().min(1),
-    companyId: z.string().min(1),
+    person_id: z.string().min(1),
+    company_id: z.string().min(1),
     title: z.string(), // '' if none
     at: z.number().int(),
   }),

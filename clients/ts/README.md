@@ -8,6 +8,12 @@ versioned with the service.
 pnpm add @baseworks/customers
 ```
 
+**0.6.0:** options are snake_case (`base_url`, `org_id`) and so are the stored event
+payload fields (`external_id`, `tax_id`, `short_id`, `created_at`, `person_id`,
+`company_id`). `baseUrl` and `orgId` are still accepted, deprecated, until the last
+caller has moved. Events written before 0.6.0 keep camelCase payloads; foldbase
+(`fcbd79f` or later) folds both. Do not roll a service back across this change.
+
 ## Client
 
 Customers are **org-scoped**: pass the active org id (sent as `X-Org-Id`) and the
@@ -17,9 +23,9 @@ caller's identity token. The service verifies org membership before every call.
 import { createCustomersClient } from '@baseworks/customers'
 
 const customers = createCustomersClient({
-  baseUrl: process.env.CUSTOMERS_SERVICE_URL!, // e.g. https://api.example.com
-  token:   identityJwt,                        // the signed-in user's JWT
-  orgId:   activeOrgId,                         // resolved via org-service
+  base_url: process.env.CUSTOMERS_SERVICE_URL!, // e.g. https://api.example.com
+  token:    identityJwt,                        // the signed-in user's JWT
+  org_id:   activeOrgId,                         // resolved via org-service
 })
 
 const acme = await customers.create({

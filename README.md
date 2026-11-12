@@ -63,11 +63,54 @@ next time; with nothing new it comes back unchanged. Start with no `after` for
 everything. `?entity=link` reads the links' feed instead (`LinkCreated`,
 `LinkRetitled`, `LinkRemoved`).
 
+Since 0.7.0 each event's `actor` is who acted as every record names them:
+`user:<id>`, `agent:<name>@<handle>`, `machine:<name>@<org id>` or
+`service:<name>` (it was the acting person's id before). The full envelope is on
+the stored event (`metadata.audit`), not in the feed.
+
 ## The record
 
 The wire is snake_case, as everywhere in the realm (ADR-043). Before 0.6.0
 this service spoke camelCase; a request that still names `externalId`, `taxId`
 or `postalCode` is read as it meant, for now. Answers are snake_case only.
+
+Since 0.7.0 the same holds in code (workspace ADR 0003): properties of objects
+and types, the auth object (`auth.user_id`), Hono context keys (`org_id`,
+`org_role`, `request_id`) and stored event payloads. Local variables, functions
+and types keep TypeScript naming. The GraphQL schema keeps its own camelCase.
+
+### Event payloads are snake_case (0.7.0)
+
+Payload fields are `snake_case` (`external_id`, `tax_id`, `short_id`,
+`created_at`, `person_id`, `company_id`); event type names and stream types are
+unchanged. History is not rewritten: events written by 0.6 and before keep
+their camelCase payloads, and foldbase (the build with the snake_case fallback,
+`fcbd79f`) reads a snake_case path from a camelCase payload when the snake_case
+key is absent, so the projection folds both. `restoreCustomer`, which merges a
+record's raw payloads itself, converts each payload to snake_case before merging,
+so a stream that holds both spellings restores in order.
+
+**Rollback.** A release that writes snake_case payloads must not be rolled back
+to one that does not: 0.6 reads the newer events as NULL columns (`external_id`,
+`tax_id`, `short_id` …) until the next rebuild under 0.7. Roll forward.
+
+### Every event says who acted (0.7.0)
+
+Every write takes an `audit` (`auditOf(c, { org_id })` from
+`@baseworks/auth/hono`): the event's `actor` is the actor string, `metadata.audit`
+is the envelope (`kind`, `actor`, `actor_id`, `on_behalf_of`, `via`,
+`credential_id`, `client`, `org_id`, `request_id`) and the correlation id is the
+request id. An agent's write is the agent's, with the person it acts for in
+`on_behalf_of`; an organization's key is `machine:<name>@<org id>`; a person by
+API token is the person with `via: token` and the token's `credential_id`.
+
+### Deprecated names
+
+`@baseworks/customers` 0.6.0 still reads `baseUrl` and `orgId` beside `base_url`
+and `org_id`: invoice, pay, stripe and billing build their client the old way.
+`@baseworks/auth` 2.3.0 and `@baseworks/org` 2.6.0 keep setting the camelCase
+context keys and auth fields for the services that have not moved; customers
+reads only the new names. They go when the last service has moved.
 
 The directory is generic: the same record serves billing, accounting and a
 CRM, so it says who a party is and nothing about what a product does with it.
