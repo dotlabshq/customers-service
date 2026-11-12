@@ -115,7 +115,7 @@ async function signIn(name: string): Promise<Person> {
   const synced = await call('iam.test', 'POST', '/_/sync', { token: svc.body['token'], body: { subject: `sub-${name}`, issuer: 'https://idp.e2e.test', email: `${name}@e2e.test`, name } })
   expect(synced.status).toBe(200)
   const id = synced.body['user'].id as string
-  const session = (await mintIdentityToken({ sub: id, type: 'human', expiresInSeconds: 3600 }))!
+  const session = (await mintIdentityToken({ sub: id, type: 'human', expires_in_seconds: 3600 }))!
   const me = await iam('GET', '/me', { token: session })
   return { id, handle: me.body['user'].handle, email: `${name}@e2e.test`, session }
 }
@@ -560,7 +560,7 @@ describe('13. garbage is 401 everywhere', () => {
     const real = (await iam('POST', '/tokens', { token: P.bob.session, body: { name: 'victim', type: 'user', scopes: ['read'] } })).body['secret'] as string
     const expired = (await iam('POST', '/tokens', { token: P.bob.session, body: { name: 'old', type: 'user', expires_at: Date.now() - 5_000 } })).body['secret'] as string
     const strangerKey = await loadSigningKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string)
-    const fromAnotherRealm = await mint(strangerKey, { sub: P.ada.id, type: 'human' }, { issuer: ISSUER, audience: AUDIENCE, expiresInSeconds: 600 })
+    const fromAnotherRealm = await mint(strangerKey, { sub: P.ada.id, type: 'human' }, { issuer: ISSUER, audience: AUDIENCE, expires_in_seconds: 600 })
     const forged = signHs256Jwt({ sub: P.ada.id, type: 'human', kind: 'human', via: 'session' } as never, 'a-secret-the-attacker-made-up-123456', 600)
     const forgedWithKnown = signHs256Jwt({ sub: P.ada.id, type: 'human' } as never, 'test-secret-32-chars-long-enough!', 600)
     const noneAlg = `${Buffer.from('{"alg":"none"}').toString('base64url')}.${Buffer.from(JSON.stringify({ sub: P.ada.id, type: 'human', exp: Math.floor(Date.now() / 1000) + 600 })).toString('base64url')}.`
