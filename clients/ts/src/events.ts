@@ -75,3 +75,16 @@ export const LinkEvents = defineAggregate('customer_link', {
   LinkRetitled: z.object({ title: z.string(), at: z.number().int() }),
   LinkRemoved: z.object({}),
 })
+
+/**
+ * A claim on an external id (0.9): what makes "no two records share one" true when two writes race. One stream per id
+ * in the organization (`ext_<hash of the id>`, built by the service), written with an expected version, so of two writers one gets a 409. It has
+ * no projection: the records' own rows say who holds an id; the stream only serializes the claim. A claim is released
+ * when the record gives the id up (changed, cleared, archived), and one nobody holds (a write that died after
+ * claiming) is taken over after a short while.
+ */
+export const ExternalIdEvents = defineAggregate('external_id', {
+  ExternalIdClaimed: z.object({ external_id: z.string().min(1), customer_id: z.string().min(1), at: z.number().int() }),
+  ExternalIdReleased: z.object({ customer_id: z.string().min(1), at: z.number().int() }),
+})
+

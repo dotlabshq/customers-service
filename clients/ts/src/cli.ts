@@ -142,7 +142,8 @@ export function buildCustomersCommand(deps: CustomersCliDeps): Command {
       .option('--tax-id <id>', 'Tax id')
       .option('--currency <cur>', 'ISO-4217 currency')
       .option('--meta <k=v...>', 'Metadata key=value (repeatable)')
-      .action(async (ref: string, opts: { name?: string; email?: string; phone?: string; externalId?: string; taxId?: string; currency?: string; meta?: string[] }) => {
+      .option('--clear <field...>', 'Clear a field: email, phone, website, tax_id, external_id, address (repeatable)')
+      .action(async (ref: string, opts: { name?: string; email?: string; phone?: string; externalId?: string; taxId?: string; currency?: string; meta?: string[]; clear?: string[] }) => {
         const body: Record<string, unknown> = {}
         if (opts.name !== undefined) body['name'] = opts.name
         if (opts.email !== undefined) body['email'] = opts.email
@@ -151,6 +152,12 @@ export function buildCustomersCommand(deps: CustomersCliDeps): Command {
         if (opts.taxId !== undefined) body['tax_id'] = opts.taxId
         if (opts.currency !== undefined) body['currency'] = opts.currency
         if (opts.meta !== undefined) body['metadata'] = parseKvPairs(opts.meta)
+        const clearable = ['email', 'phone', 'website', 'tax_id', 'external_id', 'address']
+        for (const f of (opts.clear ?? []).map((x) => x.replace(/-/g, '_'))) {
+          if (!clearable.includes(f)) { warn(`Cannot clear "${f}". Clearable: ${clearable.join(', ')}.`); return }
+          if (body[f] !== undefined) { warn(`"${f}" is both set and cleared.`); return }
+          body[f] = null
+        }
         if (!Object.keys(body).length) { warn('Provide at least one field to update.'); return }
         const res = await http.patch<{ customer: CustomerRow }>(`/customers/${ref}`, body).catch(die)
         success('Customer updated.')

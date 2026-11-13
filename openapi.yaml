@@ -130,7 +130,15 @@ paths:
         At least one field. Absent fields are left alone. A field a person has
         locked is skipped and named in `skipped_fields`; the rest is applied.
         `unlock` is applied before the write and `lock` after it. Only a person
-        locks or unlocks (a service token is answered 403 `person_only`).
+        who signed in locks or unlocks (an agent, a key, a person's API token or
+        a service is answered 403 `person_only`, and nothing is written).
+
+        `null` clears `website`, `email`, `phone`, `tax_id`, `external_id`, an
+        address part, or the whole `address` (`name`, `kind`, `roles` and
+        `currency` cannot be cleared: 400). A lock holds against a clear as
+        against a set. Clearing `external_id` frees it for another record. The
+        address is merged part by part: a part sent is set, a part sent as
+        `null` is cleared, a part left out stays.
       requestBody:
         required: true
         content:
@@ -140,6 +148,23 @@ paths:
                 - { $ref: "#/components/schemas/CustomerInput" }
                 - type: object
                   properties:
+                    website: { type: [string, "null"] }
+                    external_id: { type: [string, "null"] }
+                    email: { type: [string, "null"], format: email }
+                    phone: { type: [string, "null"] }
+                    tax_id: { type: [string, "null"] }
+                    address:
+                      oneOf:
+                        - type: object
+                          description: Each part a string (set) or null (clear).
+                          properties:
+                            line1: { type: [string, "null"] }
+                            line2: { type: [string, "null"] }
+                            city: { type: [string, "null"] }
+                            state: { type: [string, "null"] }
+                            postal_code: { type: [string, "null"] }
+                            country: { type: [string, "null"] }
+                        - { type: "null" }
                     lock: { type: array, items: { $ref: "#/components/schemas/LockableField" } }
                     unlock: { type: array, items: { $ref: "#/components/schemas/LockableField" } }
       responses:

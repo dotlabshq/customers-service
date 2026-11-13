@@ -23,6 +23,11 @@ const Address = z.object({
   state: z.string().optional(), postal_code: z.string().optional(), country: z.string().optional(),
 }).describe('Postal address; every part optional.')
 
+const AddressPatch = z.object({
+  line1: z.string().nullable().optional(), line2: z.string().nullable().optional(), city: z.string().nullable().optional(),
+  state: z.string().nullable().optional(), postal_code: z.string().nullable().optional(), country: z.string().nullable().optional(),
+}).describe('Postal address changes: a part you send is set, a part you send as null is cleared, a part you leave out stays as it is.')
+
 const fields = {
   name: z.string().min(1).describe('The name of the company, or the full name of the person.'),
   kind: z.enum(CUSTOMER_KINDS).describe('`company` (default) or `person`.'),
@@ -111,14 +116,15 @@ export function customersTools(): Tool[] {
       name: 'customers_update',
       title: 'Update a customer',
       description:
-        'Changes fields of an existing record and returns it, with `skipped_fields`. WRITES. Send only what should change; `metadata` is merged, everything else is replaced. ' +
+        'Changes fields of an existing record and returns it, with `skipped_fields`. WRITES. Send only what should change; `metadata` is merged and address parts are merged, everything else is replaced. ' +
+        'Send `null` to clear website, email, phone, tax_id, external_id, an address part or the whole address (name and kind cannot be cleared); a cleared external_id can be used by another record. ' +
         'A field a person has locked is left as it is and named in `skipped_fields`: tell the user, and do not try to work around it. ' +
         'Locking or unlocking fields is not available to you: that is for a person. `ref` is the id, short id or external id.',
       input: z.object({
         ref: z.string().min(1).describe('The record\'s id, short id or external id.'),
-        name: fields.name.optional(), kind: fields.kind.optional(), roles: fields.roles.optional(), website: fields.website.optional(), external_id: fields.external_id.optional(),
-        email: fields.email.optional(), phone: fields.phone.optional(), tax_id: fields.tax_id.optional(), currency: fields.currency.optional(),
-        address: fields.address.optional(), metadata: fields.metadata.optional(),
+        name: fields.name.optional(), kind: fields.kind.optional(), roles: fields.roles.optional(), website: fields.website.nullable().optional(), external_id: fields.external_id.nullable().optional(),
+        email: fields.email.nullable().optional(), phone: fields.phone.nullable().optional(), tax_id: fields.tax_id.nullable().optional(), currency: fields.currency.optional(),
+        address: AddressPatch.nullable().optional(), metadata: fields.metadata.optional(),
       }),
       access: 'write',
       permission: 'customer.write',

@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { CUSTOMER_KINDS, CUSTOMER_ROLES, LOCKABLE_FIELDS } from '@baseworks/customers/events'
+import { isSession } from '@baseworks/auth/principal'
 import { requireOrg } from '@baseworks/org/hono'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { permit, type OrgAccess } from '../lib/org.js'
@@ -36,19 +37,30 @@ const CreateSchema = z.object({
   metadata: z.record(z.unknown()).optional(),
 })
 
+// In an update an address part, or the whole address, may be `null`: that clears it (parts not sent stay).
+const AddressPatchSchema = z.object({
+  line1: z.string().nullable().optional(),
+  line2: z.string().nullable().optional(),
+  city: z.string().nullable().optional(),
+  state: z.string().nullable().optional(),
+  postal_code: z.string().nullable().optional(),
+  country: z.string().nullable().optional(),
+})
+
+// `null` clears website, email, phone, tax_id, external_id and the address; name and kind cannot be cleared.
 const UpdateSchema = z.object({
   name: z.string().min(1).optional(),
   kind: Kind.optional(),
   roles: Roles.optional(),
-  website: Website.optional(),
+  website: Website.nullable().optional(),
   lock: Fields.optional(),
   unlock: Fields.optional(),
-  external_id: z.string().min(1).optional(),
-  email: z.string().email().optional(),
-  phone: z.string().optional(),
-  tax_id: z.string().optional(),
+  external_id: z.string().min(1).nullable().optional(),
+  email: z.string().email().nullable().optional(),
+  phone: z.string().nullable().optional(),
+  tax_id: z.string().nullable().optional(),
   currency: z.string().length(3).optional(),
-  address: AddressSchema.optional(),
+  address: AddressPatchSchema.nullable().optional(),
   metadata: z.record(z.unknown()).optional(),
 }).refine((d) => Object.keys(d).length > 0, { message: 'Provide at least one field' })
 
@@ -165,9 +177,9 @@ export function customersRouter(store: Store, orgBaseUrl: string, org: OrgAccess
 
   app.patch('/customers/:ref', permit(org, 'customer.write'), body(UpdateSchema), async (c) => {
     const patch = c.req.valid('json')
-    // A lock is a person saying "leave this as I set it". A service cannot say
-    // that, and cannot take it back.
-    if ((patch.lock?.length || patch.unlock?.length) && c.get('org_role') === 'service') {
+    // A lock is a person saying "leave this as I set it". Only a person who signed in can say that or take it back:
+    // not an agent (the MCP tools drop lock and unlock, and so does this route), a key, a person's API token, a service.
+    if ((patch.lock?.length || patch.unlock?.length) && !isSession(c.get('principal'))) {
       return c.json({ error: 'person_only', message: 'Only a person locks or unlocks a field' }, 403)
     }
     const { customer, skipped_fields } = await store.updateCustomer(orgOf(c), c.req.param('ref'), patch, auditOf(c, { org_id: orgOf(c) })).catch(fail)

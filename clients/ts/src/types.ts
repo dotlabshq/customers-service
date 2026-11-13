@@ -86,21 +86,28 @@ export interface CreateCustomerInput {
   metadata?: Record<string, unknown>
 }
 
+/** A PATCH's address: a part given is set, a part given as `null` is cleared, a part left out stays. `null` clears the whole address. */
+export type AddressPatch = { [K in keyof Address]?: Address[K] | null }
+
+/**
+ * What to change. A field given as `null` is cleared (`website`, `email`, `phone`, `tax_id`, `external_id`, each address
+ * part, or the whole `address`); `name` and `kind` cannot be. Locks apply to a clear as to a set.
+ */
 export interface UpdateCustomerInput {
   name?: string
   kind?: CustomerKind
   roles?: CustomerRole[]
-  website?: string
+  website?: string | null
   /** Lock these fields (after this write's own values are applied). A person only. */
   lock?: LockableField[]
   /** Unlock these fields (before this write is applied). A person only. */
   unlock?: LockableField[]
-  external_id?: string
-  email?: string
-  phone?: string
-  tax_id?: string
+  external_id?: string | null
+  email?: string | null
+  phone?: string | null
+  tax_id?: string | null
   currency?: string
-  address?: Address
+  address?: AddressPatch | null
   metadata?: Record<string, unknown>
 }
 

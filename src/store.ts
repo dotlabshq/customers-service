@@ -1,6 +1,7 @@
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
 import type { EmitAudit } from '@baseworks/auth/principal'
-import { CustomerEvents, LinkEvents, LOCKABLE_FIELDS } from '@baseworks/customers/events'
+import { createHash } from 'node:crypto'
+import { CustomerEvents, ExternalIdEvents, LinkEvents, LOCKABLE_FIELDS } from '@baseworks/customers/events'
 import type {
   Customer,
   CustomerRow,
@@ -160,9 +161,68 @@ export function createStore(fb: FoldBase) {
       q: t.withAuth({ uid: 'customers-service', role: 'admin' }),
       customers: t.catalog(CustomerEvents),
       links: t.catalog(LinkEvents),
+      claims: t.catalog(ExternalIdEvents),
       events: (streamId: string, fromVersion: number) => t.readStream(streamId, { fromVersion, limit: 500 }),
       version: (streamId: string) => t.streamVersion(streamId).then((v) => v.version),
     }
+  }
+
+  // ── external ids: unique, even when two writes race ───────────────────────
+
+  /** The stream that serializes claims on one external id of an organization: a hash, so any characters are fine. */
+  const claimStream = (external_id: string) => `ext_${createHash('sha256').update(external_id).digest('hex').slice(0, 40)}`
+  /** A claim nobody holds (the write that made it died) is taken over after this long. */
+  const CLAIM_STALE_MS = 30_000
+
+  /** The last event of a claim stream, and the version it stands at. */
+  async function lastClaim(orgId: string, stream: string): Promise<{ version: number; last: { type: string; payload: Record<string, unknown> } | null }> {
+    const { version, events } = scoped(orgId)
+    const v = await version(stream)
+    if (v === 0) return { version: 0, last: null }
+    const [e] = await events(stream, v - 1)
+    return { version: v, last: e ? { type: e.type, payload: e.payload as Record<string, unknown> } : null }
+  }
+
+  /**
+   * Take the claim on an external id for a record, or say it is taken. Foldbase's expected version decides between two
+   * writers: one gets the claim, the other a 409 and looks again. A claim held by a record that really has the id is
+   * a refusal; one held by nobody (older than CLAIM_STALE_MS and no record has the id) is taken over.
+   */
+  async function claimExternalId(orgId: string, external_id: string, customer_id: string, audit: Audit): Promise<void> {
+    const { claims, q } = scoped(orgId)
+    const stream = claimStream(external_id)
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { version, last } = await lastClaim(orgId, stream)
+      if (last?.type === 'ExternalIdClaimed') {
+        const holder = String(snake(last.payload)['customer_id'] ?? '')
+        if (holder === customer_id) return
+        const held = (await q.query<CustomerRow>('customers', { where: { external_id: { eq: external_id } }, limit: 1 })).rows[0]
+        if (held) throw new StoreError(409, 'external_id_taken', `Customer with external_id '${external_id}' already exists`)
+        if (Date.now() - Number(last.payload['at'] ?? 0) < CLAIM_STALE_MS) {
+          throw new StoreError(409, 'conflict', `Another write is claiming external_id '${external_id}' right now — retry`)
+        }
+      }
+      try {
+        await claims.emit(stream, version, 'ExternalIdClaimed', { external_id, customer_id, at: Date.now() }, audit)
+        return
+      } catch (err) {
+        if (!(err instanceof FoldBaseError && err.status === 409)) throw err
+      }
+    }
+    throw new StoreError(409, 'conflict', `external_id '${external_id}' is being claimed by other writes — retry`)
+  }
+
+  /** Give a claim back (the record changed or lost the id). Best effort: a claim left behind is taken over when stale. */
+  async function releaseExternalId(orgId: string, external_id: string, customer_id: string, audit: Audit): Promise<void> {
+    if (!external_id) return
+    try {
+      const { claims } = scoped(orgId)
+      const stream = claimStream(external_id)
+      const { version, last } = await lastClaim(orgId, stream)
+      if (last?.type === 'ExternalIdClaimed' && String(last.payload['customer_id']) === customer_id) {
+        await claims.emit(stream, version, 'ExternalIdReleased', { customer_id, at: Date.now() }, audit)
+      }
+    } catch { /* see above */ }
   }
 
   async function rowByRef(orgId: string, ref: string): Promise<CustomerRow | null> {
@@ -258,6 +318,7 @@ export function createStore(fb: FoldBase) {
     }
     const id = CustomerEvents.newId()
     const now = Date.now()
+    if (input.external_id) await claimExternalId(orgId, input.external_id, id, audit)
     await customers.emit(id, 0, 'CustomerCreated', {
       external_id: input.external_id ?? '',
       name: input.name,
@@ -273,7 +334,7 @@ export function createStore(fb: FoldBase) {
       locked: '[]',
       short_id: generateShortId(),
       at: now,
-    }, audit)
+    }, audit).catch(async (err) => { if (input.external_id) await releaseExternalId(orgId, input.external_id, id, audit); throw err })
     return (await getCustomer(orgId, id))!
   }
 
@@ -291,42 +352,60 @@ export function createStore(fb: FoldBase) {
 
     const lockedNow = new Set(decodeLocked(row.locked))
     for (const f of patch.unlock ?? []) lockedNow.delete(f)
-    // What this write may not touch: locked before it, and not unlocked by it.
+    // What this write may not touch: locked before it, and not unlocked by it. A clear is a write like any other.
     const held = new Set(lockedNow)
     const skipped_fields = LOCKABLE_FIELDS.filter((f) => patch[f] !== undefined && held.has(f))
-    const take = <K extends LockableField>(f: K): UpdateCustomerInput[K] | undefined =>
-      held.has(f) ? undefined : patch[f]
     for (const f of patch.lock ?? []) lockedNow.add(f)
     const locked = JSON.stringify(LOCKABLE_FIELDS.filter((f) => lockedNow.has(f)))
 
-    if (patch.external_id && patch.external_id !== row.external_id) {
-      const dup = await getByExternalId(orgId, patch.external_id)
-      if (dup) throw new StoreError(409, 'external_id_taken', `Customer with external_id '${patch.external_id}' already exists`)
+    // A value for a text column: left alone when not named or locked, '' (no value) when `null`, else what was sent.
+    const text = (f: 'name' | 'email' | 'phone' | 'tax_id' | 'currency' | 'website', current: string): string => {
+      const v = patch[f]
+      return v === undefined || held.has(f) ? current : v === null ? '' : v
+    }
+
+    const newExternal = patch.external_id === undefined ? row.external_id : patch.external_id === null ? '' : patch.external_id
+    if (newExternal && newExternal !== row.external_id) {
+      const dup = await getByExternalId(orgId, newExternal)
+      if (dup) throw new StoreError(409, 'external_id_taken', `Customer with external_id '${newExternal}' already exists`)
     }
     const mergedMeta = patch.metadata
       ? { ...parseJson<Record<string, unknown>>(row.metadata, {}), ...patch.metadata }
       : parseJson<Record<string, unknown>>(row.metadata, {})
-    const address = take('address')
+    // An address is merged part by part: a part sent is set, a part sent as null is cleared, the rest stays.
+    // `address: null` clears all of it. Locked: left as it is.
+    let address = row.address
+    if (patch.address !== undefined && !held.has('address')) {
+      const merged: Record<string, string> = patch.address === null ? {} : { ...(toAddress(row.address) ?? {}) }
+      for (const [k, v] of Object.entries(patch.address ?? {})) { if (v === null) delete merged[k]; else if (v !== undefined) merged[k] = v }
+      address = JSON.stringify(merged)
+    }
 
     const before = snapshotOf(row)
     const after = {
-      external_id: patch.external_id ?? row.external_id,
-      name: take('name') ?? row.name,
-      email: take('email') ?? row.email,
-      phone: take('phone') ?? row.phone,
-      tax_id: take('tax_id') ?? row.tax_id,
-      currency: take('currency') ?? row.currency,
-      address: address ? JSON.stringify(address) : row.address,
+      external_id: newExternal,
+      name: text('name', row.name),
+      email: text('email', row.email),
+      phone: text('phone', row.phone),
+      tax_id: text('tax_id', row.tax_id),
+      currency: text('currency', row.currency),
+      address,
       metadata: JSON.stringify(mergedMeta),
       kind: patch.kind ?? before.kind,
       roles: patch.roles?.length ? encodeRoles(patch.roles) : before.roles,
-      website: take('website') ?? before.website,
+      website: text('website', before.website),
       locked,
     }
     // A write that only named locked fields changes nothing, and says so.
     const changed = (Object.keys(after) as Array<keyof typeof after>).some((k) => after[k] !== before[k])
     if (changed) {
-      await customers.emit(row.id, expected, 'CustomerUpdated', { ...after, at: Date.now() }, audit).catch(onConflict)
+      const claiming = !!newExternal && newExternal !== row.external_id
+      if (claiming) await claimExternalId(orgId, newExternal, row.id, audit)
+      await customers.emit(row.id, expected, 'CustomerUpdated', { ...after, at: Date.now() }, audit).catch(async (err) => {
+        if (claiming) await releaseExternalId(orgId, newExternal, row.id, audit)
+        return onConflict(err)
+      })
+      if (row.external_id && row.external_id !== newExternal) await releaseExternalId(orgId, row.external_id, row.id, audit)
     }
     return { customer: (await getCustomer(orgId, row.id))!, skipped_fields }
   }
@@ -337,6 +416,7 @@ export function createStore(fb: FoldBase) {
     const { customers, version } = scoped(orgId)
     const expected = await version(row.id)
     await customers.emit(row.id, expected, 'CustomerArchived', {}, audit).catch(onConflict)
+    if (row.external_id) await releaseExternalId(orgId, row.external_id, row.id, audit)
   }
 
   /**
@@ -373,6 +453,7 @@ export function createStore(fb: FoldBase) {
     if (s['external_id']) {
       const dup = await getByExternalId(orgId, s['external_id'])
       if (dup) throw new StoreError(409, 'external_id_taken', `Another record now has external_id '${s['external_id']}'`)
+      await claimExternalId(orgId, s['external_id'], id, audit)
     }
     await customers.emit(id, at, 'CustomerRestored', {
       external_id: s['external_id'] ?? '',
@@ -390,7 +471,7 @@ export function createStore(fb: FoldBase) {
       short_id: shortId,
       created_at: createdAt,
       at: Date.now(),
-    }, audit).catch(onConflict)
+    }, audit).catch(async (err) => { if (s['external_id']) await releaseExternalId(orgId, s['external_id'], id, audit); return onConflict(err) })
     return (await getCustomer(orgId, id))!
   }
 

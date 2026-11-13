@@ -131,6 +131,22 @@ describe('through a real MCP client', () => {
     expect(out(none).error).toBe('nothing_to_update')
     expect(calls).toEqual([])
   })
+  it('update: null clears website, email, phone, tax_id, external_id and address parts; name and kind refuse null', async () => {
+    const c = await session()
+    const patch = { ref: 'c9', website: null, email: null, phone: null, tax_id: null, external_id: null, address: { city: null, line1: 'New' } }
+    await c.callTool({ name: 'customers_update', arguments: patch })
+    expect(calls).toEqual([['update', 'c9', { website: null, email: null, phone: null, tax_id: null, external_id: null, address: { city: null, line1: 'New' } }]])
+    calls.length = 0
+    await c.callTool({ name: 'customers_update', arguments: { ref: 'c9', address: null } })
+    expect(calls).toEqual([['update', 'c9', { address: null }]])
+    calls.length = 0
+    for (const bad of [{ name: null }, { kind: null }]) {
+      const r = await c.callTool({ name: 'customers_update', arguments: { ref: 'c9', ...bad } }).then((x) => x, (e) => ({ isError: true, e }))
+      expect((r as { isError?: boolean }).isError).toBe(true)
+    }
+    expect(calls).toEqual([])
+    expect(customersTools().find((t) => t.name === 'customers_update')!.description).toMatch(/null/)
+  })
   it('update cannot lock or unlock: the fields are not in the schema and are dropped', async () => {
     const c = await session()
     await c.callTool({ name: 'customers_update', arguments: { ref: 'c9', name: 'N', lock: ['name'], unlock: ['email'] } })

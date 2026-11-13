@@ -132,8 +132,33 @@ not write its own ids into the record.
 `tax_id`, `currency` or `address`: `PATCH { "lock": ["name"] }`. A later write
 that names a locked field leaves it as it is, applies the rest, and answers
 with `skipped_fields`. `unlock` is applied before the write and `lock` after it,
-so "unlock and change" and "set and lock" are each one request. Only a person
-locks or unlocks; a service token is answered `403 person_only`.
+so "unlock and change" and "set and lock" are each one request. Only a person who
+signed in locks or unlocks: an agent (including one connected by OAuth), an
+organization's key, a person's API token, a legacy assistant token and a service
+are all answered `403 person_only`, and nothing is written (0.9; before it, only
+a service was refused). A `lock` in a create is ignored.
+
+**Clearing.** In a `PATCH`, `null` clears `website`, `email`, `phone`, `tax_id`,
+`external_id`, an address part, or the whole `address`: `{ "email": null }`.
+`name`, `kind`, `roles` and `currency` cannot be cleared (`400`). A lock holds
+against a clear exactly as against a set (the field is skipped and named in
+`skipped_fields`; a person can `unlock` and clear in one request). The address is
+**merged part by part** since 0.9 (before, a sent address replaced the whole):
+a part sent is set, a part sent as `null` is cleared, a part left out stays.
+The stored event is the whole snapshot as always, with a cleared field as `''`
+(the model's "no value", the same as a create without it); the answer and the
+projections say `null`. Clearing `external_id` frees it for another record. The
+client's `UpdateCustomerInput`, the MCP `customers_update` tool and the CLI
+(`customers update <ref> --clear email --clear external_id`) take it.
+
+**External ids are unique even when writes race** (0.9). An id is claimed through
+its own stream (`ext_<hash>`, aggregate `external_id`, written with an expected
+version) before the record is written, and released when the record changes,
+clears or archives it; of two simultaneous writers one gets the claim and the
+other `409 external_id_taken` (or `409 conflict`, "retry", while the winner is
+still writing). A claim nobody holds (the writing process died after claiming) is
+taken over after 30 seconds. Ids written before 0.9 have no claim and are still
+caught by the read before it. Rollback to 0.8 is safe (it ignores the claims).
 
 **Archive and restore.** Archiving removes the record from every read; its
 events stay. `POST /customers/:id/restore` writes it back whole, under the
