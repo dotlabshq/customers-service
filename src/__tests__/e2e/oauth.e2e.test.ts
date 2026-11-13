@@ -28,7 +28,9 @@ import { orgAccess as customersOrgAccess } from '../../lib/org.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const FB_SECRET = 'oauth-e2e-foldbase-secret-generated!'
-const ISSUER = 'https://auth.e2e.test'
+const ORIGIN = 'https://auth.e2e.test'
+/** As behind the gateway: the issuer carries the path auth is published at. */
+const ISSUER = `${ORIGIN}/v1/auth`
 const AUDIENCE = 'e2e-realm'
 const MCP = 'https://mcp.e2e.test/mcp'
 const CLAUDE_CODE = 'https://claude.ai/oauth/claude-code-client-metadata'
@@ -43,8 +45,22 @@ let svcToken = ''
 let apps: Record<string, { fetch: (r: Request) => Response | Promise<Response> }>
 let lines: string[] = []
 
+/**
+ * The gateway, as the Caddyfile does it: `/v1/auth/*` to auth's `/api/*`, `/auth/*` to its `/ui/*`, and the RFC 8414
+ * path-insertion address `/.well-known/oauth-authorization-server/v1/auth` to auth's own metadata route.
+ */
+function gateway(req: Request): Request {
+  const u = new URL(req.url)
+  if (u.hostname !== 'auth.e2e.test') return req
+  let path = u.pathname
+  if (path === '/.well-known/oauth-authorization-server/v1/auth') path = '/api/.well-known/oauth-authorization-server'
+  else if (path.startsWith('/v1/auth/')) path = `/api/${path.slice('/v1/auth/'.length)}`
+  else if (path.startsWith('/auth/')) path = `/ui/${path.slice('/auth/'.length)}`
+  u.pathname = path
+  return new Request(u, req)
+}
 const router = (async (input: string | URL | Request, init?: RequestInit) => {
-  const req = new Request(input as never, init)
+  const req = gateway(new Request(input as never, init))
   const app = apps?.[new URL(req.url).hostname]
   return app ? app.fetch(req) : realFetch(input as never, init)
 }) as typeof fetch
@@ -67,7 +83,7 @@ async function call(host: string, method: string, path: string, o: { token?: str
   try { parsed = JSON.parse(text) } catch { /* html or empty */ }
   return { status: res.status, body: parsed, text, headers: res.headers }
 }
-const auth = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('auth.e2e.test', m, p, o)
+const auth = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('auth.e2e.test', m, `/v1/auth${p}`, o)
 const iam = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('iam.e2e.test', m, `/api${p}`, o)
 const org = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('org.e2e.test', m, `/api${p}`, o)
 const cust = (m: string, p: string, o?: Parameters<typeof call>[3]) => call('customers.e2e.test', m, `/api${p}`, o)
@@ -92,9 +108,9 @@ let GLOBEX = { id: '', slug: 'globex' }
 beforeAll(async () => {
   const pem = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string
   Object.assign(process.env, {
-    AUTH_SIGNING_KEY: Buffer.from(pem).toString('base64'), AUTH_ISSUER: ISSUER, AUTH_AUDIENCE: AUDIENCE, APP_PUBLIC_URL: ISSUER, AUTH_API_PATH: '/api', AUTH_UI_PATH: '/ui',
+    AUTH_SIGNING_KEY: Buffer.from(pem).toString('base64'), AUTH_ISSUER: ISSUER, AUTH_AUDIENCE: AUDIENCE, APP_PUBLIC_URL: ORIGIN, AUTH_API_PATH: '/v1/auth', AUTH_UI_PATH: '/auth',
     AUTH_SERVICE_CLIENTS: Object.entries(CLIENT_SECRETS).map(([k, v]) => `${k}:${v}`).join(','),
-    AUTH_JWKS_URI: 'https://auth.e2e.test/api/.well-known/jwks.json', AUTH_URL: 'https://auth.e2e.test/api',
+    AUTH_JWKS_URI: `${ISSUER}/.well-known/jwks.json`, AUTH_URL: ISSUER,
     IAM_SERVICE_URL: 'https://iam.e2e.test', ORG_SERVICE_URL: 'https://org.e2e.test', AUTH_MCP_RESOURCES: MCP,
     ORG_ROLE_CACHE_SECONDS: '0', CUSTOMERS_PERMISSION_CACHE_SECONDS: '0', AUTH_EXCHANGE_CACHE: 'off', CUSTOMERS_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.customers,
   })
@@ -164,7 +180,8 @@ const refresh = (client_id: string, refresh_token: string) => auth('POST', '/tok
 
 describe('1. discovery', () => {
   it('the metadata says what Claude Code and Claude Desktop need', async () => {
-    const r = await auth('GET', '/.well-known/oauth-authorization-server')
+    // RFC 8414 path insertion: the issuer has a path, so the document is at the host root with that path after it.
+    const r = await call('auth.e2e.test', 'GET', '/.well-known/oauth-authorization-server/v1/auth')
     expect(r.status).toBe(200)
     expect(r.body).toMatchObject({
       issuer: ISSUER, authorization_endpoint: `${ISSUER}/authorize`, token_endpoint: `${ISSUER}/token`, registration_endpoint: `${ISSUER}/register`,
@@ -418,5 +435,58 @@ describe('6. what the client sent, for the record', () => {
     const out = lines.join('')
     expect(out).not.toMatch(/bwr_[A-Za-z0-9_-]{8,}/)
     expect(out).not.toMatch(/eyJ[A-Za-z0-9_-]{8,}\./)
+  })
+})
+
+describe('7. two MCP servers: the realm\'s and a product\'s', () => {
+  const QUILLPATH = 'https://quillpath.e2e.test/v1/mcp'
+  const EX = 'urn:ietf:params:oauth:grant-type:token-exchange'
+  const asMcp = async (subject: string, resource?: string) => auth('POST', '/token', {
+    token: await serviceToken('mcp'),
+    form: { grant_type: EX, subject_token: subject, subject_token_type: 'urn:ietf:params:oauth:token-type:access_token', ...(resource ? { resource } : {}) },
+  })
+
+  it('a token made for the product\'s server is refused by the exchange as the realm\'s, and the other way round', async () => {
+    process.env['AUTH_MCP_RESOURCES'] = `${MCP},${QUILLPATH}`
+    try {
+      claudeCodeDocument()
+      const forProduct = async (resource: string) => {
+        const p = pkce()
+        const q = new URLSearchParams({ response_type: 'code', client_id: CLAUDE_CODE, redirect_uri: 'http://localhost:47000/callback', code_challenge: p.challenge, code_challenge_method: 'S256', state: 's', scope: 'read', resource })
+        const page = await auth('GET', `/authorize?${q}`, { cookie: P.ada.cookie })
+        expect(page.status, page.text.slice(0, 200)).toBe(200)
+        const req = /name="req" value="([^"]+)"/.exec(page.text)![1]!
+        const done = await auth('POST', '/authorize', { cookie: P.ada.cookie, form: { req, decision: 'approve', org_id: GLOBEX.id, access: 'read' } })
+        const code = new URL(done.headers.get('location')!).searchParams.get('code')!
+        const res = await exchangeCode({ code, verifier: p.verifier, redirect_uri: 'http://localhost:47000/callback', client_id: CLAUDE_CODE, page: '' }, { resource })
+        expect(res.status).toBe(200)
+        return res.body
+      }
+      const product = await forProduct(QUILLPATH)
+      const realmServer = await forProduct(MCP)
+      expect(claims(product['access_token'])['aud']).toBe(QUILLPATH)
+      expect(claims(realmServer['access_token'])['aud']).toBe(MCP)
+
+      // each exchange, as the server it was made for: a realm token that works
+      const ok = await asMcp(product['access_token'], QUILLPATH)
+      expect(ok.status).toBe(200)
+      expect((await cust('GET', '/customers', { token: ok.body['access_token'], org: 'globex' })).status).toBe(200)
+      expect((await asMcp(realmServer['access_token'], MCP)).status).toBe(200)
+
+      // …and as the OTHER server: refused
+      for (const [token, as] of [[product['access_token'], MCP], [realmServer['access_token'], QUILLPATH]] as const) {
+        const r = await asMcp(token, as)
+        expect(r.status).toBe(400)
+        expect(r.body['error']).toBe('invalid_grant')
+      }
+      // naming no server when there are several is refused too
+      expect((await asMcp(product['access_token'])).status).toBe(400)
+      // a client that asks for a server the realm does not know
+      const p = pkce()
+      const bad = await auth('GET', `/authorize?${new URLSearchParams({ response_type: 'code', client_id: CLAUDE_CODE, redirect_uri: 'http://localhost:47001/callback', code_challenge: p.challenge, code_challenge_method: 'S256', state: 'x', resource: 'https://evil.example/mcp' })}`, { cookie: P.ada.cookie })
+      expect(new URL(bad.headers.get('location')!).searchParams.get('error')).toBe('invalid_target')
+    } finally {
+      process.env['AUTH_MCP_RESOURCES'] = MCP
+    }
   })
 })
