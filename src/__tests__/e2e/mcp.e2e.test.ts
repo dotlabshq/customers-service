@@ -210,10 +210,10 @@ let adaTokens: { access_token: string; refresh_token: string }
 const resourceParams: Array<string | null> = []
 
 describe('1. the 401 and the discovery a client does with it', () => {
-  it('no token: 401 with a challenge that names the metadata and asks for read', async () => {
+  it('no token: 401 with a challenge that names the metadata and asks for read and write', async () => {
     const res = await call(MCP_URL, 'POST', { json: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '1' } } } })
     expect(res.status).toBe(401)
-    expect(res.headers.get('www-authenticate')).toBe(`Bearer resource_metadata="${PRM_URL}", scope="read"`)
+    expect(res.headers.get('www-authenticate')).toBe(`Bearer resource_metadata="${PRM_URL}", scope="read write"`)
   })
   it('the protected resource metadata (RFC 9728) names our issuer, and the authorization server metadata (RFC 8414) is at the path-inserted address', async () => {
     const prm = await call(PRM_URL, 'GET')
@@ -240,7 +240,7 @@ describe('2. Claude Code signs in: CIMD client, consent, code, token', () => {
     expect(url.searchParams.get('client_id')).toBe(CLAUDE_CODE)
     expect(url.searchParams.get('code_challenge_method')).toBe('S256')
     expect(url.searchParams.get('redirect_uri')).toBe(ada.redirectUrl)
-    expect(url.searchParams.get('scope')).toBe('read')
+    expect(url.searchParams.get('scope')).toBe('read write')
     resourceParams.push(url.searchParams.get('resource'))
   })
 
