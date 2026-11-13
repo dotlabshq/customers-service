@@ -209,7 +209,7 @@ describe('2. Claude Code: a CIMD client on a random loopback port', () => {
     expect(flow.page).toContain('This application runs on your own computer')
   })
 
-  it('the code becomes a five-minute MCP-audience token and a refresh token', async () => {
+  it('the code becomes a one-hour MCP-audience token and a refresh token', async () => {
     const res = await exchangeCode(flow)
     expect(res.status).toBe(200)
     t = res.body
@@ -218,7 +218,7 @@ describe('2. Claude Code: a CIMD client on a random loopback port', () => {
       iss: ISSUER, aud: MCP, kind: 'agent', via: 'oauth', actor: `agent:claude-code@${P.ada.handle}`, on_behalf_of: `user:${P.ada.id}`,
       org_id: ACME.id, access: ['read', 'write'], client_id: CLAUDE_CODE, client: 'mcp',
     })
-    expect(c['exp'] - c['iat']).toBe(300)
+    expect(c['exp'] - c['iat']).toBe(3600)
     expect(t['refresh_token']).toMatch(/^bwr_/)
   })
 

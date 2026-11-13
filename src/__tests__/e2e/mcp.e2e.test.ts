@@ -373,6 +373,61 @@ describe('5. a revoked grant stops at refresh', () => {
   })
 })
 
+describe('5b. the access token lives an hour; a revocation still bites within the realm token\'s five minutes', () => {
+  it('after revoking on the Agents tab the MCP access token still verifies, a call within the cached realm token still works, and the first call after it ends is refused', async () => {
+    claudeCodeDocument()
+    const p = new FakeClaudeCode()
+    const c = await connectWith(p)
+    await expect(c.connect()).rejects.toBeInstanceOf(UnauthorizedError)
+    const { code } = await consent(P.ada, p.redirects[0]!, { access: 'write' })
+    await c.transport.finishAuth(code)
+    const access = p.saved.tokens.access_token as string
+    expect(p.saved.tokens.expires_in).toBe(3600)
+    const jwt = claims(access)
+    expect(jwt['exp'] - jwt['iat']).toBe(3600)
+    const rpc = (id: number) => router(MCP_URL, { method: 'POST', headers: { authorization: `Bearer ${access}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'customers_list', arguments: {} } }) })
+    expect((await rpc(1)).status).toBe(200)
+
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const del = await iam('DELETE', `/agents/${jwt['sub']}/tokens/${jwt['credential_id']}`, { token: P.ada.session })
+      expect(del.status).toBe(200)
+      // the access token is still a valid token ...
+      const r = await (await import('../../../../auth-service/src/lib/realm.js')).realm()
+      const { verifier } = await import('@baseworks/auth/identity')
+      expect(await verifier({ jwks: r.jwks!, issuer: ISSUER, audience: MCP_URL })(access)).not.toBeNull()
+      // ... and the realm token the server already holds is good for its five minutes
+      vi.setSystemTime(Date.now() + 120_000)
+      expect((await rpc(2)).status).toBe(200)
+      // past that (the server asks again 30 s before the end) the exchange is refused: iam says the grant is gone
+      vi.setSystemTime(Date.now() + 160_000)
+      const late = await rpc(3)
+      expect(late.status).toBe(401)
+      expect(late.headers.get('www-authenticate')).toContain('invalid_token')
+      expect(audited().some((o) => o['event'] === 'oauth_token' && o['outcome'] === 'refused' && o['reason'] === 'grant_not_live_unknown')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('5c. Dynamic Client Registration with the SDK client', () => {
+  it('a client without a metadata document registers itself, shows up on the consent page under its own name, and an oauth_register line is written', async () => {
+    const reg = new (class extends FakeClaudeCode {
+      readonly clientMetadataUrl = undefined as never
+      get clientMetadata() { return { client_name: 'Some MCP Client', redirect_uris: [this.redirectUrl], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none', scope: 'read write', application_type: 'native', client_uri: 'http://localhost:1' } }
+    })()
+    delete (reg as { clientMetadataUrl?: string }).clientMetadataUrl
+    const c = await connectWith(reg)
+    await expect(c.connect()).rejects.toBeInstanceOf(UnauthorizedError)
+    expect(reg.saved.info?.client_id).toMatch(/^bwc_/)
+    const page = await call(reg.redirects[0]!.toString(), 'GET', { cookie: P.ada.cookie })
+    expect(page.status).toBe(200)
+    expect(page.text).toContain('Some MCP Client')
+    expect(audited().some((o) => o['event'] === 'oauth_register' && o['outcome'] === 'ok' && String(o['redirect_hosts']).includes('localhost'))).toBe(true)
+  })
+})
+
 describe('6. what the server refuses', () => {
   it('a token made for another MCP server of the realm, a realm token, and a person\'s own token', async () => {
     // a real authorization for the product\'s server
