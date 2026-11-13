@@ -42,9 +42,7 @@ const fields = {
   metadata: z.record(z.unknown()).describe('Free-form key/values. On update they are merged into what is there.'),
 }
 
-type Tool = McpTool<CustomersMcpClients>
-
-export function customersTools(): Tool[] {
+export function customersTools(): McpTool<CustomersMcpClients>[] {
   return [
     defineTool<CustomersMcpClients, z.ZodObject<{
       q: z.ZodOptional<z.ZodString>; kind: z.ZodOptional<z.ZodEnum<['company', 'person']>>; role: z.ZodOptional<z.ZodEnum<['customer', 'supplier', 'employee', 'partner']>>

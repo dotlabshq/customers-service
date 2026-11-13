@@ -7,6 +7,7 @@ export type {
   Customer,
   CustomerRow,
   Address,
+  AddressPatch,
   CreateCustomerInput,
   UpdateCustomerInput,
   UpdateResult,

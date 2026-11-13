@@ -1,6 +1,6 @@
 {
   "name": "@baseworks/customers",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Customers capability: typed HTTP client, event catalog, projections, and CLI plugin for customers-service. Contract-first, versioned with the service.",
   "type": "module",
   "publishConfig": {
@@ -41,5 +41,13 @@
     "typescript": "^5.9.3",
     "vitest": "^4.1.9",
     "@modelcontextprotocol/sdk": "^1.32.2"
+  },
+  "peerDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.0"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/sdk": {
+      "optional": true
+    }
   }
 }
