@@ -41,10 +41,10 @@ type Tool = McpTool<CustomersMcpClients>
 
 export function customersTools(): Tool[] {
   return [
-    defineTool<CustomersMcpClients, {
+    defineTool<CustomersMcpClients, z.ZodObject<{
       q: z.ZodOptional<z.ZodString>; kind: z.ZodOptional<z.ZodEnum<['company', 'person']>>; role: z.ZodOptional<z.ZodEnum<['customer', 'supplier', 'employee', 'partner']>>
       tax_id: z.ZodOptional<z.ZodString>; external_id: z.ZodOptional<z.ZodString>; limit: z.ZodOptional<z.ZodNumber>; cursor: z.ZodOptional<z.ZodString>
-    }>({
+    }>>({
       name: 'customers_list',
       title: 'List or search customers',
       description:
