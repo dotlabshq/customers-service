@@ -373,7 +373,7 @@ describe('5. a revoked grant stops at refresh', () => {
   })
 })
 
-describe('5b. the access token lives an hour; a revocation still bites within the realm token\'s five minutes', () => {
+describe('5b. the access token lives an hour; a revocation still bites within the exchange cache window', () => {
   it('after revoking on the Agents tab the MCP access token still verifies, a call within the cached realm token still works, and the first call after it ends is refused', async () => {
     claudeCodeDocument()
     const p = new FakeClaudeCode()
@@ -396,11 +396,11 @@ describe('5b. the access token lives an hour; a revocation still bites within th
       const r = await (await import('../../../../auth-service/src/lib/realm.js')).realm()
       const { verifier } = await import('@baseworks/auth/identity')
       expect(await verifier({ jwks: r.jwks!, issuer: ISSUER, audience: MCP_URL })(access)).not.toBeNull()
-      // ... and the realm token the server already holds is good for its five minutes
-      vi.setSystemTime(Date.now() + 120_000)
+      // ... and the realm token the server already holds is reused for its cache window (60 s by default)
+      vi.setSystemTime(Date.now() + 30_000)
       expect((await rpc(2)).status).toBe(200)
-      // past that (the server asks again 30 s before the end) the exchange is refused: iam says the grant is gone
-      vi.setSystemTime(Date.now() + 160_000)
+      // past that the server exchanges again, and iam says the grant is gone
+      vi.setSystemTime(Date.now() + 40_000)
       const late = await rpc(3)
       expect(late.status).toBe(401)
       expect(late.headers.get('www-authenticate')).toContain('invalid_token')
