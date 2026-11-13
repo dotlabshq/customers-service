@@ -263,6 +263,7 @@ describe('2. Claude Code signs in: CIMD client, consent, code, token', () => {
   it('initialize, tools/list (a read grant sees the read tools only) and a read tool', async () => {
     const c = await connectWith(ada)
     await c.connect()
+    expect(c.client.getInstructions()).toContain('Search before you create')
     const names = (await c.client.listTools()).tools.map((t) => t.name)
     expect(names).toEqual(['customers_list', 'customers_get', 'customers_changes'])
     const r = textOf(await c.client.callTool({ name: 'customers_list', arguments: {} }))
