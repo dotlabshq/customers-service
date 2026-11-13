@@ -133,3 +133,19 @@ For customers-service 0.6.0, which speaks snake_case like the rest of the realm
 This client needs service 0.6.0 or later; the service still reads the old
 names in a request, so an older client keeps writing but reads undefined for
 the renamed fields. The GraphQL module keeps its camelCase field names.
+
+## MCP tools (0.7.0)
+
+`@baseworks/customers/mcp` exports `customersTools()`: five tools for an MCP server built with
+[`@baseworks/mcp`](../../../../packages/baseworks-mcp), over this same client (so a tool can never do what the API would refuse):
+
+| Tool | Access | Permission | What |
+|---|---|---|---|
+| `customers_list` | read | `customer.read` | list or search (`q`, `kind`, `role`, `tax_id`, `external_id`, `limit`, `cursor`) |
+| `customers_get` | read | `customer.read` | one record by id, short id or external id |
+| `customers_create` | **write** | `customer.write` | add a company or a person |
+| `customers_update` | **write** | `customer.write` | change fields (locked fields are skipped and named) |
+| `customers_changes` | read | `customer.read` | what changed after a cursor |
+
+Not offered: locking and unlocking fields (a person's decision), archive and restore. Descriptions are written for a model: when to use
+the tool, what it returns, what needs a person. `ctx.clients.customers` must be a `CustomersClient` built from the realm token.
