@@ -30,7 +30,8 @@
     "tsx": "^4.22.5",
     "typescript": "^5.9.3",
     "vitest": "^4.1.9",
-    "zod": "^3.25.76"
+    "zod": "^3.25.76",
+    "@modelcontextprotocol/sdk": "^1.32.2"
   },
   "files": [
     "dist",
