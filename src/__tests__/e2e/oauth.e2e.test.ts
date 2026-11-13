@@ -272,7 +272,7 @@ describe('2. Claude Code: a CIMD client on a random loopback port', () => {
     expect(audited().some((o) => o['event'] === 'oauth_token' && o['step'] === 'refresh_reuse_detected' && o['client_id'] === CLAUDE_CODE)).toBe(true)
   })
 
-  it('asked again for the same thing the person is not asked: a code at once (the agent and grant are reused or recreated)', async () => {
+  it('asked again for the same thing: the agent is reused, and a loopback client still sees the page', async () => {
     claudeCodeDocument()
     const p = pkce()
     const q = new URLSearchParams({ response_type: 'code', client_id: CLAUDE_CODE, redirect_uri: 'http://localhost:31000/callback', code_challenge: p.challenge, code_challenge_method: 'S256', state: 's', scope: 'read write offline_access', resource: MCP })
@@ -285,10 +285,12 @@ describe('2. Claude Code: a CIMD client on a random loopback port', () => {
     const tok = await exchangeCode({ code, verifier: p.verifier, redirect_uri: 'http://localhost:31000/callback', client_id: CLAUDE_CODE, page: '' })
     expect(tok.status).toBe(200)
     expect((await iam('GET', '/agents', { token: P.ada.session })).body['agents']).toHaveLength(1)
-    // now it is identical to a live grant: no page
+    // identical to a live grant, but a LOOPBACK redirect is a program on this computer that anything can claim to be:
+    // it always sees the page, with what was chosen last time selected
     const again = await auth('GET', `/authorize?${q}`, { cookie: P.ada.cookie })
-    expect(again.status).toBe(302)
-    expect(new URL(again.headers.get('location')!).searchParams.get('code')).toBeTruthy()
+    expect(again.status).toBe(200)
+    expect(again.headers.get('location')).toBeNull()
+    expect(again.text).toMatch(new RegExp(`<option value="${ACME.id}" selected>`))
   })
 })
 
@@ -326,6 +328,19 @@ describe('3. Claude Desktop: a Dynamically Registered client with an https callb
     const del = await iam('DELETE', `/agents/${c['sub']}/tokens/${c['credential_id']}`, { token: P.ada.session })
     expect(del.status).toBe(200)
     expect((await refresh(client_id, t['refresh_token'])).status).toBe(400)
+  })
+
+  it('a client that comes back to an https address, asking for what was agreed, is not asked again: a code at once', async () => {
+    const p = pkce()
+    const q = new URLSearchParams({ response_type: 'code', client_id, redirect_uri: CLAUDE_DESKTOP_CB, code_challenge: p.challenge, code_challenge_method: 'S256', state: 's', scope: 'read', resource: MCP })
+    // the grant above was revoked by the Agents tab: agree once more, then it is remembered
+    const first = await authorize(P.ada, client_id, CLAUDE_DESKTOP_CB, { org: GLOBEX.id, access: 'read', scope: 'read' })
+    expect((await exchangeCode(first)).status).toBe(200)
+    // Ada is in two organizations and has a grant for one of them: exactly one match, so no page
+    const again = await auth('GET', `/authorize?${q}`, { cookie: P.ada.cookie })
+    expect(again.status).toBe(302)
+    expect(new URL(again.headers.get('location')!).origin).toBe('https://claude.ai')
+    expect(new URL(again.headers.get('location')!).searchParams.get('code')).toBeTruthy()
   })
 
   it('RFC 7009 revoke also ends a grant', async () => {
