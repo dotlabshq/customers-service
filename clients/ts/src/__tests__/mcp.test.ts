@@ -104,15 +104,17 @@ describe('through a real MCP client', () => {
     expect(r.customer).toMatchObject({ id: 'new', name: 'Acme', kind: 'person' })
     expect(calls).toEqual([['create', { name: 'Acme', kind: 'person', roles: ['supplier'], email: 'a@b.test', currency: 'EUR', address: { city: 'Berlin' }, metadata: { tier: 'gold' } }]])
   })
-  it('create refuses what the API would: no name, a bad email, a bad currency, an unknown field is dropped', async () => {
+  it('create refuses what the API would: no name, a bad email, a bad currency, an unknown field', async () => {
     const c = await session()
     for (const args of [{}, { name: '' }, { name: 'x', email: 'nope' }, { name: 'x', currency: 'EURO' }, { name: 'x', roles: [] }]) {
       const r = await c.callTool({ name: 'customers_create', arguments: args }).catch((e) => e)
       expect(r instanceof Error || (r as { isError?: boolean }).isError, JSON.stringify(args)).toBeTruthy()
     }
     expect(calls).toEqual([])
-    await c.callTool({ name: 'customers_create', arguments: { name: 'x', lock: ['name'], secret: 1 } })
-    expect(calls[0]![1]).toEqual({ name: 'x' })
+    const r = await c.callTool({ name: 'customers_create', arguments: { name: 'x', lock: ['name'], secret: 1 } })
+    expect(r.isError).toBe(true)
+    expect((r.content as Array<{ text: string }>)[0]!.text).toMatch(/^unknown arguments 'lock', 'secret' for customers_create; known: /)
+    expect(calls).toEqual([])
   })
   it('create with a duplicate external id is the service\'s error, not ours', async () => {
     const c = await session({ clients: () => ({ customers: { ...fake, create: async () => { throw new CustomersError(409, 'external_id_taken', "already exists") } } }) } as never)
@@ -147,10 +149,12 @@ describe('through a real MCP client', () => {
     expect(calls).toEqual([])
     expect(customersTools().find((t) => t.name === 'customers_update')!.description).toMatch(/null/)
   })
-  it('update cannot lock or unlock: the fields are not in the schema and are dropped', async () => {
+  it('update cannot lock or unlock: the fields are not in the schema and the call is refused', async () => {
     const c = await session()
-    await c.callTool({ name: 'customers_update', arguments: { ref: 'c9', name: 'N', lock: ['name'], unlock: ['email'] } })
-    expect(calls).toEqual([['update', 'c9', { name: 'N' }]])
+    const r = await c.callTool({ name: 'customers_update', arguments: { ref: 'c9', name: 'N', lock: ['name'], unlock: ['email'] } })
+    expect(r.isError).toBe(true)
+    expect((r.content as Array<{ text: string }>)[0]!.text).toMatch(/^unknown arguments 'lock', 'unlock' for customers_update; known: /)
+    expect(calls).toEqual([])
   })
 
   it('changes: the cursor in, the cursor out; entity selects the feed', async () => {
