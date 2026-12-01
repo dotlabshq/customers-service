@@ -11,7 +11,7 @@
  * Not offered, on purpose: locking and unlocking fields (a person's decision), archiving and restoring.
  */
 import { z } from 'zod'
-import { defineTool, type McpTool } from '@baseworks/mcp'
+import { defineTool, withPaging, PAGE_DEFAULT_LIMIT, type McpTool } from '@baseworks/mcp'
 import type { CustomersClient } from './client.js'
 import { CUSTOMER_KINDS, CUSTOMER_ROLES } from './events.js'
 
@@ -53,29 +53,28 @@ export function customersTools(): McpTool<CustomersMcpClients>[] {
       description:
         'Lists the organization\'s customer directory (customers, suppliers, employees, partners: companies and people), newest first, or searches it. ' +
         'Use it first whenever you need to find somebody: `q` matches name, email, website, tax id and external id, so search before creating to avoid a duplicate. ' +
-        'Narrow with `kind`, `role` or an exact `tax_id` or `external_id`. Returns `{ customers, next_cursor }`; pass `next_cursor` back as `cursor` for the next page (null means that was the last). ' +
+        'Narrow with `kind`, `role` or an exact `tax_id` or `external_id`. Returns `{ customers, next }`. Paged: at most `limit` (default 100, max 500); when `next` is not null there is more: call again with the same filters and `cursor: next`. `next_cursor` is the deprecated name of `next`. ' +
         'Read only. Archived records are not listed.',
-      input: z.object({
+      input: z.object(withPaging(z, {
         q: fields.name.optional().describe('Text to look for in name, email, website, tax id or external id.'),
         kind: fields.kind.optional(),
         role: z.enum(CUSTOMER_ROLES).optional().describe('Only records that have this role.'),
         tax_id: fields.tax_id.optional().describe('An exact tax or VAT number.'),
         external_id: fields.external_id.optional().describe('An exact external id: returns that one record (or none).'),
-        limit: z.number().int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 25).'),
-        cursor: z.string().optional().describe('`next_cursor` from the previous page.'),
-      }),
+      })),
       access: 'read',
       permission: 'customer.read',
       async run(ctx, a) {
         if (a.external_id) {
           const found = await ctx.clients.customers.getByExternalId(a.external_id).catch((e: { status?: number }) => (e.status === 404 ? null : Promise.reject(e)))
-          return { customers: found ? [found] : [], next_cursor: null }
+          return { customers: found ? [found] : [], next: null, next_cursor: null }
         }
-        return ctx.clients.customers.page({
-          limit: a.limit ?? 25,
+        const res = await ctx.clients.customers.page({
+          limit: a.limit ?? PAGE_DEFAULT_LIMIT,
           ...(a.q ? { q: a.q } : {}), ...(a.kind ? { kind: a.kind } : {}), ...(a.role ? { role: a.role } : {}),
           ...(a.tax_id ? { tax_id: a.tax_id } : {}), ...(a.cursor ? { cursor: a.cursor } : {}),
         })
+        return { customers: res.customers, next: res.next_cursor, next_cursor: res.next_cursor }
       },
     }),
 

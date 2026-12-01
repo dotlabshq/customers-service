@@ -43,7 +43,7 @@ describe('the tool set', () => {
   it('descriptions are written for a model: when to use it, what it returns, and what needs a person', () => {
     const d = Object.fromEntries(customersTools().map((t) => [t.name, t.description]))
     expect(d['customers_list']).toMatch(/search before creating/i)
-    expect(d['customers_list']).toMatch(/next_cursor/)
+    expect(d['customers_list']).toMatch(/cursor: next/)
     expect(d['customers_get']).toMatch(/id, its short id, or its external id/)
     expect(d['customers_create']).toMatch(/WRITES/)
     expect(d['customers_create']).toMatch(/external_id_taken/)
@@ -70,20 +70,20 @@ describe('through a real MCP client', () => {
 
   it('list: a search, a page size, a cursor; the page comes back with its cursor', async () => {
     const c = await session()
-    expect(out(await c.callTool({ name: 'customers_list', arguments: { q: 'acme', kind: 'company', role: 'supplier', limit: 5, cursor: 'c0', tax_id: 'T1' } }))).toEqual({ customers: [{ id: 'c1', name: 'Acme' }], next_cursor: 'cur1' })
+    expect(out(await c.callTool({ name: 'customers_list', arguments: { q: 'acme', kind: 'company', role: 'supplier', limit: 5, cursor: 'c0', tax_id: 'T1' } }))).toEqual({ customers: [{ id: 'c1', name: 'Acme' }], next: 'cur1', next_cursor: 'cur1' })
     expect(calls).toEqual([['page', { limit: 5, q: 'acme', kind: 'company', role: 'supplier', tax_id: 'T1', cursor: 'c0' }]])
     calls.length = 0
     await c.callTool({ name: 'customers_list', arguments: {} })
-    expect(calls).toEqual([['page', { limit: 25 }]])
+    expect(calls).toEqual([['page', { limit: 100 }]])
   })
   it('list by external_id returns that record, or an empty list for a miss (not an error)', async () => {
     const c = await session()
-    expect(out(await c.callTool({ name: 'customers_list', arguments: { external_id: 'ext-1' } }))).toEqual({ customers: [{ id: 'c2', external_id: 'ext-1' }], next_cursor: null })
-    expect(out(await c.callTool({ name: 'customers_list', arguments: { external_id: 'missing' } }))).toEqual({ customers: [], next_cursor: null })
+    expect(out(await c.callTool({ name: 'customers_list', arguments: { external_id: 'ext-1' } }))).toEqual({ customers: [{ id: 'c2', external_id: 'ext-1' }], next: null, next_cursor: null })
+    expect(out(await c.callTool({ name: 'customers_list', arguments: { external_id: 'missing' } }))).toEqual({ customers: [], next: null, next_cursor: null })
   })
   it('list refuses a page size out of range and an unknown kind', async () => {
     const c = await session()
-    for (const args of [{ limit: 0 }, { limit: 101 }, { limit: 1.5 }, { kind: 'robot' }, { role: 'boss' }]) {
+    for (const args of [{ limit: 0 }, { limit: 501 }, { limit: 1.5 }, { kind: 'robot' }, { role: 'boss' }]) {
       const r = await c.callTool({ name: 'customers_list', arguments: args }).catch((e) => e)
       expect(r instanceof Error || (r as { isError?: boolean }).isError, JSON.stringify(args)).toBeTruthy()
     }
@@ -169,5 +169,56 @@ describe('through a real MCP client', () => {
   it('a permission reader hides what the person may not do', async () => {
     const c = await session({ permissions: async () => ['customer.read'] })
     expect((await c.listTools()).tools.map((x) => x.name)).toEqual(['customers_list', 'customers_get', 'customers_changes'])
+  })
+})
+
+const refused = async (c: Client, name: string, args: Record<string, unknown>) => {
+  const r = await c.callTool({ name, arguments: args }).catch((e) => e)
+  return r instanceof Error || !!(r as { isError?: boolean }).isError
+}
+
+describe('customers_list is paged by the service\'s cursor', () => {
+  const rows = Array.from({ length: 7 }, (_, i) => ({ id: `c${i}` }))
+  /** The service's keyset paging over `rows`: its cursors are its own, and it refuses one it did not give. */
+  const paged = { ...fake, page: async (q: { limit: number; cursor?: string }) => {
+    calls.push(['page', q])
+    if (q.cursor && !/^after-\d+$/.test(q.cursor)) throw Object.assign(new Error('This cursor is not one this service gave'), { code: 'invalid_cursor', status: 400 })
+    const from = q.cursor ? Number(q.cursor.slice(6)) : 0
+    return { customers: rows.slice(from, from + q.limit), next_cursor: from + q.limit < rows.length ? `after-${from + q.limit}` : null }
+  } }
+  const open = () => session({ clients: () => ({ customers: paged }) } as never)
+  const answer = (r: { content?: unknown }) => JSON.parse(((r.content as Array<{ text: string }>)[0]!).text)
+
+  it('asks for 100 by default and says there is nothing more', async () => {
+    const page = answer(await (await open()).callTool({ name: 'customers_list', arguments: {} }))
+    expect(page.customers).toHaveLength(7)
+    expect(page.next).toBeNull()
+    expect(calls).toEqual([['page', { limit: 100 }]])
+  })
+  it('walks to the end with `next` as the cursor', async () => {
+    const c = await open()
+    const seen: string[] = []
+    let cursor: string | null = null
+    do {
+      const page: { customers: Array<{ id: string }>; next: string | null } = answer(await c.callTool({ name: 'customers_list', arguments: { limit: 3, ...(cursor ? { cursor } : {}) } }))
+      seen.push(...page.customers.map((r) => r.id))
+      cursor = page.next
+    } while (cursor)
+    expect(seen).toEqual(rows.map((r) => r.id))
+  })
+  it('takes 500, refuses 501, and passes on the service\'s refusal of a cursor', async () => {
+    const c = await open()
+    await c.callTool({ name: 'customers_list', arguments: { limit: 500 } })
+    expect(calls).toEqual([['page', { limit: 500 }]])
+    expect(await refused(c, 'customers_list', { limit: 501 })).toBeTruthy()
+    expect(answer(await c.callTool({ name: 'customers_list', arguments: { cursor: 'junk' } }))).toMatchObject({ error: 'invalid_cursor', status: 400 })
+  })
+  it('takes no `offset`: it never did', async () => {
+    expect(await refused(await open(), 'customers_list', { offset: 5 })).toBeTruthy()
+    expect(calls).toEqual([])
+  })
+  it('says how to page', () => {
+    const d = customersTools().find((t) => t.name === 'customers_list')!.description
+    for (const w of ['default 100', 'max 500', 'cursor: next']) expect(d, w).toContain(w)
   })
 })

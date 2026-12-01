@@ -142,7 +142,7 @@ the renamed fields. The GraphQL module keeps its camelCase field names.
 
 | Tool | Access | Permission | What |
 |---|---|---|---|
-| `customers_list` | read | `customer.read` | list or search (`q`, `kind`, `role`, `tax_id`, `external_id`, `limit`, `cursor`) |
+| `customers_list` | read | `customer.read` | list or search (`q`, `kind`, `role`, `tax_id`, `external_id`; paged: `limit` default 100, max 500, `cursor`, `next`; `next_cursor` is the old name of `next`) |
 | `customers_get` | read | `customer.read` | one record by id, short id or external id |
 | `customers_create` | **write** | `customer.write` | add a company or a person |
 | `customers_update` | **write** | `customer.write` | change fields; `null` clears website, email, phone, tax_id, external_id, an address part (locked fields are skipped and named) |
