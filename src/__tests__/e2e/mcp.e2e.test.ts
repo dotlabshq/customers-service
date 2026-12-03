@@ -4,7 +4,8 @@
  *
  *   401 → protected resource metadata → authorization server metadata → a Client ID Metadata Document client
  *   → authorize → consent → code → token → initialize → tools/list → a read tool → a write tool (after a step-up,
- *   because the first grant was read only) → the customer's event is `agent:claude-code@<handle>` via oauth
+ *   because the first grant was read only) → the customer's event is the agent chosen on the consent page, with the
+ *   connection (`agent:claude-code@<handle>`) in `act`, via oauth
  *   → a revoked grant stops at refresh → a token for another resource is refused → no outbound request carries
  *   the MCP token but the exchange at auth-service.
  */
@@ -41,6 +42,8 @@ const MCP_URL = `${MCP_ORIGIN}/v1/mcp`
 const PRODUCT_MCP = 'https://quillpath.e2e.test/v1/mcp'
 const PRM_URL = `${MCP_ORIGIN}/.well-known/oauth-protected-resource/v1/mcp`
 const CLAUDE_CODE = 'https://claude.ai/oauth/claude-code-client-metadata'
+/** The agent the person picks under "This connection works as": not the client's name, so it cannot be mistaken for the connection. */
+const WORKS_AS = 'bookkeeper'
 const CLIENT_SECRETS = { 'auth-service': 'a-' + randomBytes(8).toString('hex'), customers: 'c-' + randomBytes(8).toString('hex') }
 
 const savedEnv = { ...process.env }
@@ -191,7 +194,7 @@ async function consent(who: Person, url: URL, answer: { access: 'read' | 'write'
   const page = await call(url.toString(), 'GET', { cookie: who.cookie })
   expect(page.status, page.text.slice(0, 300)).toBe(200)
   const req = /name="req" value="([^"]+)"/.exec(page.text)![1]!
-  const done = await call(`${ISSUER}/authorize`, 'POST', { cookie: who.cookie, form: { req, decision: answer.decision ?? 'approve', org_id: ACME, access: answer.access } })
+  const done = await call(`${ISSUER}/authorize`, 'POST', { cookie: who.cookie, form: { req, decision: answer.decision ?? 'approve', org_id: ACME, access: answer.access, new_agent: WORKS_AS } })
   expect(done.status).toBe(302)
   const back = new URL(done.headers.get('location')!)
   expect(back.searchParams.get('iss')).toBe(ISSUER)
@@ -267,7 +270,7 @@ describe('2. Claude Code signs in: CIMD client, consent, code, token', () => {
     const names = (await c.client.listTools()).tools.map((t) => t.name)
     expect(names).toEqual(['customers_list', 'customers_get', 'customers_changes'])
     const r = textOf(await c.client.callTool({ name: 'customers_list', arguments: {} }))
-    expect(r).toEqual({ customers: [], next_cursor: null })
+    expect(r).toEqual({ customers: [], next: null, next_cursor: null })
     await c.client.close()
   })
 })
@@ -314,11 +317,14 @@ describe('3. a write needs write: the server asks for it, the client steps up', 
     expect(ch.changes.length).toBeGreaterThan(0)
     await c2.client.close()
 
-    // the event says who: the agent, for the person, through oauth
+    // the event says who: the agent the person chose, for the person, through oauth
     const events = (await rawFor(ACME).readAll({ limit: 10000 })) as unknown as Array<{ type: string; actor: string; payload: { name?: string }; metadata?: { audit?: Record<string, unknown> } }>
     const ev = events.find((e) => e.type === 'CustomerCreated' && e.payload.name === 'Via Claude Ltd')!
-    expect(ev.actor).toBe(`agent:claude-code@${P.ada.handle}`)
-    expect(ev.metadata?.audit).toMatchObject({ kind: 'agent', via: 'oauth', on_behalf_of: `user:${P.ada.id}`, org_id: ACME, actor_id: claims(ada.saved.tokens.access_token)['sub'] })
+    expect(ev.actor).toBe(`agent:${WORKS_AS}@${P.ada.handle}`)
+    const connection = claims(ada.saved.tokens.access_token)['sub'] as string
+    expect(ev.metadata?.audit).toMatchObject({ kind: 'agent', via: 'oauth', on_behalf_of: `user:${P.ada.id}`, org_id: ACME, act: `agent:claude-code@${P.ada.handle}` })
+    expect(ev.metadata?.audit?.['actor_id']).toEqual(expect.any(String))
+    expect(ev.metadata?.audit?.['actor_id']).not.toBe(connection)
     expect(events.length).toBeGreaterThan(before.events)
   })
 
@@ -485,6 +491,6 @@ describe('7. nothing carries the MCP token but the exchange', () => {
     const authorize = audited().filter((o) => o['event'] === 'oauth_authorize' && o['step'] === 'consent_shown')
     expect(authorize.length).toBeGreaterThan(0)
     process.stderr.write(`[mcp-e2e] the SDK client sent resource on /authorize: ${resourceParams.join(',')}; audit resource_sent: ${authorize.map((o) => o['resource_sent']).join(',')}\n`)
-    expect(audited().some((o) => o['event'] === 'oauth_token' && o['step'] === 'exchanged' && o['actor'] === `agent:claude-code@${P.ada.handle}`)).toBe(true)
+    expect(audited().some((o) => o['event'] === 'oauth_token' && o['step'] === 'exchanged' && o['actor'] === `agent:${WORKS_AS}@${P.ada.handle}`)).toBe(true)
   })
 })
