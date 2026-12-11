@@ -288,3 +288,19 @@ Build/publish the image with the justfile:
 just build-docker 0.1.0   # → ghcr.io/dotlabshq/customers-service:0.1.0
 just release-docker 0.1.0 # build + push
 ```
+
+## CI, images and releases (this repo on its own)
+
+GitHub runs `.github/workflows/ci.yml` on every push and PR, without the monorepo:
+`.github/scripts/standalone-deps.mjs` rewrites the `workspace:` deps of the checkout to
+their published npm versions (one version per `@baseworks` package), the service uses
+the client of the same commit, and the tests run against foldbase built from
+`dotlabshq/foldbase` at the commit in `FOLDBASE_REF`. The e2e needs the private sibling
+services and runs only in the monorepo. The `image` job builds `Dockerfile` (which
+builds from this repo alone: node 22 alpine pinned by digest, a non-root `svc` user, no
+npm, npx, corepack or yarn at runtime) and fails on a HIGH or CRITICAL vulnerability
+that has a fix.
+
+`@baseworks/customers` is published by `.github/workflows/release.yml` on a tag
+`client-v<version of clients/ts/package.json>`, with npm trusted publishing and
+provenance (no npm token). Report vulnerabilities as `SECURITY.md` says.
