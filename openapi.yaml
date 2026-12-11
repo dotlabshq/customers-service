@@ -15,6 +15,17 @@ info:
     `/v1/customers/...` and strips that prefix (ADR-042 §4). `/v1` is also
     mounted here for callers that predate the gateway.
 
+    **A service calling as itself** (`type: service`, 0.10.0) is not asked of
+    org-service: each action names the services that may call it (`services` in
+    the manifest: stripe and `product`, the realm's product backend mapped by
+    `SERVICE_CALLERS=product:<client id>`, for `customer.read` and
+    `customer.write`; nobody for `customer.archive`). Unlisted calls are allowed
+    and logged in 0.10.0; with `ENFORCE_SERVICE_ACTIONS=1` they get 403
+    `forbidden` with `reason: service_not_allowed` and `permission`.
+
+    **Readiness** (0.10.0): until its projections are registered with foldbase
+    the service answers `503 { error: "not_ready" }` with `Retry-After`.
+
 servers:
   - url: https://example.com/v1/customers
     description: Behind a gateway
@@ -33,9 +44,19 @@ paths:
     get:
       tags: [discovery]
       summary: Liveness
+      description: 200 while the process runs; `ready` says whether the API serves yet (0.10.0).
       security: []
       responses:
-        "200": { description: ok }
+        "200": { description: "ok: `{ ok, service, ready }`" }
+
+  /readyz:
+    get:
+      tags: [discovery]
+      summary: Readiness (0.10.0)
+      security: []
+      responses:
+        "200": { description: ready }
+        "503": { description: "not_ready: the projections are not registered with foldbase yet; `Retry-After` is set" }
 
   /.well-known/service:
     get:

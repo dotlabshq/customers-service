@@ -13,7 +13,10 @@ import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { FoldBase } from '../../../../foldbase/clients/ts/dist/index.js'
 // @ts-expect-error — plain ESM helper, no types
-import { bootServer, signJwt } from '../../../../foldbase/conformance/harness.mjs'
+import { bootServer } from '../../../../foldbase/conformance/harness.mjs'
+import type { AddressInfo } from 'node:net'
+import { serve, type ServerType } from '@hono/node-server'
+import { serviceToken as serviceTokenSource } from '@baseworks/auth/service-token'
 import { parseJwtPayload } from '@baseworks/auth/jwt'
 import { resetAuthExchange, resetAuthVerifier } from '@baseworks/auth/hono'
 import { encodeSession } from '../../../../auth-service/src/lib/cookies.js'
@@ -25,23 +28,27 @@ import { createApp as createIam, registerDefinitions as iamDefinitions } from '.
 import { createApp as createOrg, registerDefinitions as orgDefinitions } from '../../../../org-service/src/app.js'
 import { createApp as createCustomers, registerDefinitions as customersDefinitions } from '../../app.js'
 import { orgAccess as customersOrgAccess } from '../../lib/org.js'
+import { customersFoldbase } from '../../lib/foldbase.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const FB_SECRET = 'oauth-e2e-foldbase-secret-generated!'
 const ORIGIN = 'https://auth.e2e.test'
 /** As behind the gateway: the issuer carries the path auth is published at. */
 const ISSUER = `${ORIGIN}/v1/auth`
 const AUDIENCE = 'e2e-realm'
 const MCP = 'https://mcp.e2e.test/mcp'
 const CLAUDE_CODE = 'https://claude.ai/oauth/claude-code-client-metadata'
+/** The agent the person picks under "This connection works as" (auth-service 2.8.0): not the client's name, so it cannot be mistaken for the connection. */
+const WORKS_AS = 'bookkeeper'
 const CLAUDE_DESKTOP_CB = 'https://claude.ai/api/mcp/auth_callback'
-const CLIENT_SECRETS = { 'auth-service': 'a-' + randomBytes(8).toString('hex'), customers: 'c-' + randomBytes(8).toString('hex'), mcp: 'm-' + randomBytes(8).toString('hex') }
+const CLIENT_SECRETS = { 'auth-service': 'a-' + randomBytes(8).toString('hex'), customers: 'c-' + randomBytes(8).toString('hex'), mcp: 'm-' + randomBytes(8).toString('hex'), 'e2e-services': 'e-' + randomBytes(8).toString('hex') }
 
 const savedEnv = { ...process.env }
 const realFetch = globalThis.fetch
 let fbStop: () => Promise<void>
 let fbBase = ''
-let svcToken = ''
+/** The test's own foldbase token source: client `e2e-services`, audience `foldbase`, asked of auth (ADR 0013). */
+let testFbToken: () => Promise<string>
+let authServer: ServerType | undefined
 let apps: Record<string, { fetch: (r: Request) => Response | Promise<Response> }>
 let lines: string[] = []
 
@@ -65,7 +72,7 @@ const router = (async (input: string | URL | Request, init?: RequestInit) => {
   return app ? app.fetch(req) : realFetch(input as never, init)
 }) as typeof fetch
 
-const rawFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: svcToken, tenant }).withAuth({ uid: 'e2e', role: 'admin' })
+const rawFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: testFbToken, tenant }).withAuth({ uid: 'e2e', role: 'admin' })
 const audited = () => lines.join('').split('\n').filter(Boolean).flatMap((l) => { try { const o = JSON.parse(l); return o?.audit === 1 ? [o as Record<string, any>] : [] } catch { return [] } })
 
 interface Res { status: number; body: Record<string, any>; text: string; headers: Headers }
@@ -110,11 +117,14 @@ beforeAll(async () => {
   Object.assign(process.env, {
     AUTH_SIGNING_KEY: Buffer.from(pem).toString('base64'), AUTH_ISSUER: ISSUER, AUTH_AUDIENCE: AUDIENCE, APP_PUBLIC_URL: ORIGIN, AUTH_API_PATH: '/v1/auth', AUTH_UI_PATH: '/auth',
     AUTH_SERVICE_CLIENTS: Object.entries(CLIENT_SECRETS).map(([k, v]) => `${k}:${v}`).join(','),
+    // customers and the test's own client ask auth for foldbase tokens (ADR 0013): foldbase has no secret
+    AUTH_SERVICE_AUDIENCES: 'foldbase=customers,e2e-services',
     AUTH_JWKS_URI: `${ISSUER}/.well-known/jwks.json`, AUTH_URL: ISSUER,
     IAM_SERVICE_URL: 'https://iam.e2e.test', ORG_SERVICE_URL: 'https://org.e2e.test', AUTH_MCP_RESOURCES: MCP,
     ORG_ROLE_CACHE_SECONDS: '0', CUSTOMERS_PERMISSION_CACHE_SECONDS: '0', AUTH_EXCHANGE_CACHE: 'off', CUSTOMERS_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.customers,
   })
   delete process.env['JWT_SECRET']
+  for (const k of ['FOLDBASE_TOKEN', 'BASEWORKS_TOKEN', 'FOLDBASE_JWT_SECRET', 'SERVICE_PRIVATE_KEY', 'ENFORCE_SERVICE_ACTIONS', 'SERVICE_CALLERS']) delete process.env[k]
   resetRealm(); resetAuthVerifier(); resetAuthExchange()
   vi.spyOn(console, 'log').mockImplementation(() => {})
   vi.spyOn(console, 'warn').mockImplementation(() => {})
@@ -122,16 +132,25 @@ beforeAll(async () => {
   vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => { lines.push(String(chunk)); return true }) as never)
   vi.stubGlobal('fetch', router)
 
-  const es = await bootServer({ cmd: './bin/foldbase', dir: resolve(here, '../../../../foldbase/go'), env: { FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_SECRET: FB_SECRET } })
+  // auth-service, also on a real local port: foldbase (a Go process) fetches its JWKS there and takes nothing else (ADR 0013)
+  const authApp = createAuth({ kv: new (class { m = new Map<string, string>(); async get(k: string) { return this.m.get(k) ?? null } async set(k: string, v: string) { this.m.set(k, v) } async del(k: string) { this.m.delete(k) } })() as never })
+  authServer = await new Promise<ServerType>((ok) => { const s = serve({ fetch: authApp.fetch, port: 0, hostname: '127.0.0.1' }, () => ok(s)) })
+  apps = { 'auth.e2e.test': authApp }
+  const es = await bootServer({ cmd: './bin/foldbase', dir: resolve(here, '../../../../foldbase/go'), env: {
+    FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_ISSUER: ISSUER, FOLDBASE_REQUIRE_JWKS: '1', FOLDBASE_JWT_SECRET: '', JWT_SECRET: '',
+    FOLDBASE_JWKS_URI: `http://127.0.0.1:${(authServer.address() as AddressInfo).port}/api/.well-known/jwks.json`,
+  } })
   fbBase = es.base; fbStop = es.stop
-  svcToken = signJwt({ sub: 'e2e-services', type: 'service' }, FB_SECRET)
-  const fbFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: svcToken, tenant })
+  testFbToken = serviceTokenSource({ auth_url: ISSUER, client_id: 'e2e-services', client_secret: CLIENT_SECRETS['e2e-services'], audience: 'foldbase', fetch: router })
+  const fbFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: testFbToken, tenant })
   const iamFb = fbFor('iam'); await iamDefinitions(iamFb)
   const orgFb = fbFor('org'); await orgDefinitions(orgFb)
-  const custFb = fbFor('customers'); await customersDefinitions(custFb)
+  // customers as index.ts wires it: no FOLDBASE_TOKEN, its foldbase token from auth on its own client secret
   const custOrg = customersOrgAccess('https://org.e2e.test', process.env, router)
+  const custFb = customersFoldbase(custOrg.tokens, { ...process.env, FOLDBASE_SERVICE_URL: fbBase }, () => {}).fb
+  await customersDefinitions(custFb)
   apps = {
-    'auth.e2e.test': createAuth({ kv: new (class { m = new Map<string, string>(); async get(k: string) { return this.m.get(k) ?? null } async set(k: string, v: string) { this.m.set(k, v) } async del(k: string) { this.m.delete(k) } })() as never }),
+    'auth.e2e.test': authApp,
     'iam.e2e.test': createIam(iamFb, { org: null }),
     'org.e2e.test': createOrg(orgFb),
     'customers.e2e.test': createCustomers(custFb, 'https://org.e2e.test', { org: custOrg }),
@@ -148,6 +167,7 @@ afterAll(async () => {
   process.env = { ...savedEnv }
   resetRealm(); resetAuthVerifier(); resetAuthExchange()
   await fbStop?.()
+  await new Promise<void>((r) => (authServer ? authServer.close(() => r()) : r()))
 })
 
 /** Claude Code's published metadata document, served by the test as claude.ai would serve it. */
@@ -158,7 +178,7 @@ const claudeCodeDocument = () => setClientDocumentFetcher(async (url) => {
 
 interface Flow { code: string; verifier: string; redirect_uri: string; client_id: string; page: string }
 /** The client side of the spec: authorize, the person signs in and answers the consent, the redirect carries the code. */
-async function authorize(who: Person, client_id: string, redirect_uri: string, o: { org?: string; access?: string; send_resource?: boolean; scope?: string; decision?: string } = {}): Promise<Flow> {
+async function authorize(who: Person, client_id: string, redirect_uri: string, o: { org?: string; access?: string; send_resource?: boolean; scope?: string; decision?: string; works_as?: string } = {}): Promise<Flow> {
   const p = pkce()
   const q = new URLSearchParams({
     response_type: 'code', client_id, redirect_uri, code_challenge: p.challenge, code_challenge_method: 'S256', state: 'state-' + randomBytes(4).toString('hex'),
@@ -167,7 +187,7 @@ async function authorize(who: Person, client_id: string, redirect_uri: string, o
   const page = await auth('GET', `/authorize?${q}`, { cookie: who.cookie })
   expect(page.status, page.text.slice(0, 200)).toBe(200)
   const req = /name="req" value="([^"]+)"/.exec(page.text)![1]!
-  const done = await auth('POST', '/authorize', { cookie: who.cookie, form: { req, decision: o.decision ?? 'approve', org_id: o.org ?? ACME.id, access: o.access ?? 'write' } })
+  const done = await auth('POST', '/authorize', { cookie: who.cookie, form: { req, decision: o.decision ?? 'approve', org_id: o.org ?? ACME.id, access: o.access ?? 'write', new_agent: o.works_as ?? WORKS_AS } })
   expect(done.status).toBe(302)
   const to = new URL(done.headers.get('location')!)
   expect(to.searchParams.get('iss')).toBe(ISSUER)
@@ -222,11 +242,18 @@ describe('2. Claude Code: a CIMD client on a random loopback port', () => {
     expect(t['refresh_token']).toMatch(/^bwr_/)
   })
 
-  it('the agent is Ada\'s, with its client, on her Agents tab and on her account page', async () => {
+  it('the connection is Ada\'s, with its client, on her Agents tab and on her account page; it works as the agent she chose', async () => {
     const agents = (await iam('GET', '/agents', { token: P.ada.session })).body['agents'] as Array<Record<string, any>>
-    expect(agents).toEqual([expect.objectContaining({ client_id: CLAUDE_CODE, client_name: 'Claude Code', actor: `agent:claude-code@${P.ada.handle}` })])
+    // auth-service 2.8.0: a connection never works as itself; the consent page names the agent it works as
+    expect(agents).toEqual([
+      expect.objectContaining({ client_id: CLAUDE_CODE, client_name: 'Claude Code', actor: `agent:claude-code@${P.ada.handle}` }),
+      expect.objectContaining({ name: WORKS_AS, client_id: null, actor: `agent:${WORKS_AS}@${P.ada.handle}`, default_for: [expect.objectContaining({ client_id: CLAUDE_CODE })] }),
+    ])
     const page = await call('iam.e2e.test', 'GET', '/ui/agents', { cookie: `oidc_token=${P.ada.session}` })
-    expect(page.text).toContain('OAuth · Claude Code')
+    // iam-service 0.12.2: the connection is listed under Connections by its client's name, the agent says whose default it is
+    expect(page.text).toContain('<h2>Connections</h2>')
+    expect(page.text).toMatch(new RegExp(`<span class="name">Claude Code</span><div class="sub"><code>agent:claude-code@${P.ada.handle}</code>`))
+    expect(page.text).toContain('Default agent of: Claude Code')
     const tokens = (await iam('GET', `/agents/${agents[0]!['id']}/tokens`, { token: P.ada.session })).body['tokens']
     expect(tokens).toEqual([expect.objectContaining({ type: 'oauth', org_id: ACME.id, scopes: ['read', 'write'] })])
   })
@@ -242,8 +269,9 @@ describe('2. Claude Code: a CIMD client on a random loopback port', () => {
     expect(made.status, made.text).toBe(201)
     const ev = ((await rawFor(ACME.id).readAll({ limit: 1000 })) as unknown as Array<{ type: string; actor: string; metadata?: { audit?: Record<string, unknown> }; payload: { name?: string } }>)
       .find((e) => e.type === 'CustomerCreated' && e.payload.name === 'Via MCP Ltd')!
-    expect(ev.actor).toBe(`agent:claude-code@${P.ada.handle}`)
-    expect(ev.metadata?.audit).toMatchObject({ kind: 'agent', via: 'oauth', on_behalf_of: `user:${P.ada.id}`, org_id: ACME.id })
+    // the write is the chosen agent's, with the connection in `act` (auth-service 2.8.0)
+    expect(ev.actor).toBe(`agent:${WORKS_AS}@${P.ada.handle}`)
+    expect(ev.metadata?.audit).toMatchObject({ kind: 'agent', via: 'oauth', on_behalf_of: `user:${P.ada.id}`, org_id: ACME.id, act: `agent:claude-code@${P.ada.handle}` })
     // and read-only things work, while a different organization is closed to it (bound to acme)
     expect((await cust('GET', '/customers', { token: ex.body['access_token'], org: 'acme' })).status).toBe(200)
     expect((await cust('GET', '/customers', { token: ex.body['access_token'], org: 'globex' })).status).toBe(403)
@@ -280,11 +308,12 @@ describe('2. Claude Code: a CIMD client on a random loopback port', () => {
     const page = await auth('GET', `/authorize?${q}`, { cookie: P.ada.cookie })
     expect(page.status).toBe(200)
     const req = /name="req" value="([^"]+)"/.exec(page.text)![1]!
-    const done = await auth('POST', '/authorize', { cookie: P.ada.cookie, form: { req, decision: 'approve', org_id: ACME.id, access: 'write' } })
+    const done = await auth('POST', '/authorize', { cookie: P.ada.cookie, form: { req, decision: 'approve', org_id: ACME.id, access: 'write', new_agent: WORKS_AS } })
     const code = new URL(done.headers.get('location')!).searchParams.get('code')!
     const tok = await exchangeCode({ code, verifier: p.verifier, redirect_uri: 'http://localhost:31000/callback', client_id: CLAUDE_CODE, page: '' })
     expect(tok.status).toBe(200)
-    expect((await iam('GET', '/agents', { token: P.ada.session })).body['agents']).toHaveLength(1)
+    // the connection and the agent it works as, both reused: no third agent
+    expect(((await iam('GET', '/agents', { token: P.ada.session })).body['agents'] as Array<{ name: string }>).map((a) => a.name)).toEqual(['claude-code', WORKS_AS])
     // identical to a live grant, but a LOOPBACK redirect is a program on this computer that anything can claim to be:
     // it always sees the page, with what was chosen last time selected
     const again = await auth('GET', `/authorize?${q}`, { cookie: P.ada.cookie })
@@ -330,17 +359,29 @@ describe('3. Claude Desktop: a Dynamically Registered client with an https callb
     expect((await refresh(client_id, t['refresh_token'])).status).toBe(400)
   })
 
-  it('a client that comes back to an https address, asking for what was agreed, is not asked again: a code at once', async () => {
+  it('a client that comes back to an https address, asking for what was agreed, is not asked again by a person in one organization or none: a code at once', async () => {
     const p = pkce()
     const q = new URLSearchParams({ response_type: 'code', client_id, redirect_uri: CLAUDE_DESKTOP_CB, code_challenge: p.challenge, code_challenge_method: 'S256', state: 's', scope: 'read', resource: MCP })
-    // the grant above was revoked by the Agents tab: agree once more, then it is remembered
-    const first = await authorize(P.ada, client_id, CLAUDE_DESKTOP_CB, { org: GLOBEX.id, access: 'read', scope: 'read' })
+    // Bob is in no organization: agree once, then it is remembered
+    const first = await authorize(P.bob, client_id, CLAUDE_DESKTOP_CB, { access: 'read', scope: 'read' })
     expect((await exchangeCode(first)).status).toBe(200)
-    // Ada is in two organizations and has a grant for one of them: exactly one match, so no page
-    const again = await auth('GET', `/authorize?${q}`, { cookie: P.ada.cookie })
+    const again = await auth('GET', `/authorize?${q}`, { cookie: P.bob.cookie })
     expect(again.status).toBe(302)
     expect(new URL(again.headers.get('location')!).origin).toBe('https://claude.ai')
     expect(new URL(again.headers.get('location')!).searchParams.get('code')).toBeTruthy()
+  })
+
+  it('a person in two organizations is always shown the page when the client comes back, with the organization chosen last selected', async () => {
+    const p = pkce()
+    const q = new URLSearchParams({ response_type: 'code', client_id, redirect_uri: CLAUDE_DESKTOP_CB, code_challenge: p.challenge, code_challenge_method: 'S256', state: 's', scope: 'read', resource: MCP })
+    // the grant above was revoked by the Agents tab: agree once more; auth-service 2.8.1 remembers it, but does not skip the page
+    // for Ada, who is in two organizations and must be able to pick the other one when she reconnects
+    const first = await authorize(P.ada, client_id, CLAUDE_DESKTOP_CB, { org: GLOBEX.id, access: 'read', scope: 'read' })
+    expect((await exchangeCode(first)).status).toBe(200)
+    const again = await auth('GET', `/authorize?${q}`, { cookie: P.ada.cookie })
+    expect(again.status).toBe(200)
+    expect(again.headers.get('location')).toBeNull()
+    expect(again.text).toMatch(new RegExp(`<option value="${GLOBEX.id}" selected>`))
   })
 
   it('RFC 7009 revoke also ends a grant', async () => {
@@ -408,7 +449,7 @@ describe('5. a person with no organization, and a code that must be used once', 
     expect(page.status).toBe(200)
     expect(page.text).toContain('You are not in an organization yet')
     const req = /name="req" value="([^"]+)"/.exec(page.text)![1]!
-    const done = await auth('POST', '/authorize', { cookie: P.bob.cookie, form: { req, decision: 'approve', access: 'write' } })
+    const done = await auth('POST', '/authorize', { cookie: P.bob.cookie, form: { req, decision: 'approve', access: 'write', new_agent: WORKS_AS } })
     const code = new URL(done.headers.get('location')!).searchParams.get('code')!
     const f: Flow = { code, verifier: p.verifier, redirect_uri: 'http://localhost:43000/callback', client_id: CLAUDE_CODE, page: '' }
     expect((await exchangeCode(f, { code_verifier: pkce().verifier })).status).toBe(400)
@@ -428,7 +469,7 @@ describe('5. a person with no organization, and a code that must be used once', 
     expect([200, 302]).toContain(page.status)
     if (page.status === 200) {
       const req = /name="req" value="([^"]+)"/.exec(page.text)![1]!
-      const done = await auth('POST', '/authorize', { cookie: P.ada.cookie, form: { req, decision: 'approve', org_id: 'org-she-is-not-in', access: 'read' } })
+      const done = await auth('POST', '/authorize', { cookie: P.ada.cookie, form: { req, decision: 'approve', org_id: 'org-she-is-not-in', access: 'read', new_agent: WORKS_AS } })
       expect(done.status).toBe(400)
     }
   })
@@ -471,7 +512,7 @@ describe('7. two MCP servers: the realm\'s and a product\'s', () => {
         const page = await auth('GET', `/authorize?${q}`, { cookie: P.ada.cookie })
         expect(page.status, page.text.slice(0, 200)).toBe(200)
         const req = /name="req" value="([^"]+)"/.exec(page.text)![1]!
-        const done = await auth('POST', '/authorize', { cookie: P.ada.cookie, form: { req, decision: 'approve', org_id: GLOBEX.id, access: 'read' } })
+        const done = await auth('POST', '/authorize', { cookie: P.ada.cookie, form: { req, decision: 'approve', org_id: GLOBEX.id, access: 'read', new_agent: WORKS_AS } })
         const code = new URL(done.headers.get('location')!).searchParams.get('code')!
         const res = await exchangeCode({ code, verifier: p.verifier, redirect_uri: 'http://localhost:47000/callback', client_id: CLAUDE_CODE, page: '' }, { resource })
         expect(res.status).toBe(200)

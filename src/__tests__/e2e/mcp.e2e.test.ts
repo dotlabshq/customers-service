@@ -18,7 +18,10 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js'
 import { FoldBase } from '../../../../foldbase/clients/ts/dist/index.js'
 // @ts-expect-error — plain ESM helper, no types
-import { bootServer, signJwt } from '../../../../foldbase/conformance/harness.mjs'
+import { bootServer } from '../../../../foldbase/conformance/harness.mjs'
+import type { AddressInfo } from 'node:net'
+import { serve, type ServerType } from '@hono/node-server'
+import { serviceToken as serviceTokenSource } from '@baseworks/auth/service-token'
 import { parseJwtPayload } from '@baseworks/auth/jwt'
 import { resetAuthExchange, resetAuthVerifier } from '@baseworks/auth/hono'
 import { encodeSession } from '../../../../auth-service/src/lib/cookies.js'
@@ -31,9 +34,9 @@ import { createApp as createOrg, registerDefinitions as orgDefinitions } from '.
 import { createApp as createMcp } from '../../../../mcp-service/src/app.js'
 import { createApp as createCustomers, registerDefinitions as customersDefinitions } from '../../app.js'
 import { orgAccess as customersOrgAccess } from '../../lib/org.js'
+import { customersFoldbase } from '../../lib/foldbase.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const FB_SECRET = 'mcp-e2e-foldbase-secret-generated-here!'
 const ORIGIN = 'https://auth.e2e.test'
 const ISSUER = `${ORIGIN}/v1/auth`
 const AUDIENCE = 'e2e-realm'
@@ -44,13 +47,15 @@ const PRM_URL = `${MCP_ORIGIN}/.well-known/oauth-protected-resource/v1/mcp`
 const CLAUDE_CODE = 'https://claude.ai/oauth/claude-code-client-metadata'
 /** The agent the person picks under "This connection works as": not the client's name, so it cannot be mistaken for the connection. */
 const WORKS_AS = 'bookkeeper'
-const CLIENT_SECRETS = { 'auth-service': 'a-' + randomBytes(8).toString('hex'), customers: 'c-' + randomBytes(8).toString('hex') }
+const CLIENT_SECRETS = { 'auth-service': 'a-' + randomBytes(8).toString('hex'), customers: 'c-' + randomBytes(8).toString('hex'), 'e2e-services': 'e-' + randomBytes(8).toString('hex') }
 
 const savedEnv = { ...process.env }
 const realFetch = globalThis.fetch
 let fbStop: () => Promise<void>
 let fbBase = ''
-let svcToken = ''
+/** The test's own foldbase token source: client `e2e-services`, audience `foldbase`, asked of auth (ADR 0013). */
+let testFbToken: () => Promise<string>
+let authServer: ServerType | undefined
 let apps: Record<string, { fetch: (r: Request) => Response | Promise<Response> }>
 let lines: string[] = []
 const outbound: Array<{ host: string; method: string; path: string; headers: Record<string, string>; body: string }> = []
@@ -83,7 +88,7 @@ const router = (async (input: string | URL | Request, init?: RequestInit) => {
   return app ? app.fetch(req) : realFetch(input as never, init)
 }) as typeof fetch
 
-const rawFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: svcToken, tenant }).withAuth({ uid: 'e2e', role: 'admin' })
+const rawFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: testFbToken, tenant }).withAuth({ uid: 'e2e', role: 'admin' })
 const audited = () => lines.join('').split('\n').filter(Boolean).flatMap((l) => { try { const o = JSON.parse(l); return o?.audit === 1 ? [o as Record<string, any>] : [] } catch { return [] } })
 
 interface Res { status: number; body: Record<string, any>; text: string; headers: Headers }
@@ -124,26 +129,38 @@ beforeAll(async () => {
   Object.assign(process.env, {
     AUTH_SIGNING_KEY: Buffer.from(pem).toString('base64'), AUTH_ISSUER: ISSUER, AUTH_AUDIENCE: AUDIENCE, APP_PUBLIC_URL: ORIGIN, AUTH_API_PATH: '/v1/auth', AUTH_UI_PATH: '/auth',
     AUTH_SERVICE_CLIENTS: Object.entries(CLIENT_SECRETS).map(([k, v]) => `${k}:${v}`).join(','),
+    // customers and the test's own client ask auth for foldbase tokens (ADR 0013): foldbase has no secret
+    AUTH_SERVICE_AUDIENCES: 'foldbase=customers,e2e-services',
     AUTH_JWKS_URI: `${ISSUER}/.well-known/jwks.json`, AUTH_URL: ISSUER, IAM_SERVICE_URL: 'https://iam.e2e.test', ORG_SERVICE_URL: 'https://org.e2e.test',
     AUTH_MCP_RESOURCES: `${MCP_URL},${PRODUCT_MCP}`, ORG_ROLE_CACHE_SECONDS: '0', CUSTOMERS_PERMISSION_CACHE_SECONDS: '0', AUTH_EXCHANGE_CACHE: 'off',
     CUSTOMERS_SERVICE_CLIENT_SECRET: CLIENT_SECRETS.customers,
   })
   delete process.env['JWT_SECRET']
+  for (const k of ['FOLDBASE_TOKEN', 'BASEWORKS_TOKEN', 'FOLDBASE_JWT_SECRET', 'SERVICE_PRIVATE_KEY', 'ENFORCE_SERVICE_ACTIONS', 'SERVICE_CALLERS']) delete process.env[k]
   resetRealm(); resetAuthVerifier(); resetAuthExchange()
   for (const m of ['log', 'warn', 'error'] as const) vi.spyOn(console, m).mockImplementation(() => {})
   vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => { lines.push(String(chunk)); return true }) as never)
   vi.stubGlobal('fetch', router)
 
-  const es = await bootServer({ cmd: './bin/foldbase', dir: resolve(here, '../../../../foldbase/go'), env: { FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_SECRET: FB_SECRET } })
+  // auth-service, also on a real local port: foldbase (a Go process) fetches its JWKS there and takes nothing else (ADR 0013)
+  const authApp = createAuth({ kv: new (class { m = new Map<string, string>(); async get(k: string) { return this.m.get(k) ?? null } async set(k: string, v: string) { this.m.set(k, v) } async del(k: string) { this.m.delete(k) } })() as never })
+  authServer = await new Promise<ServerType>((ok) => { const s = serve({ fetch: authApp.fetch, port: 0, hostname: '127.0.0.1' }, () => ok(s)) })
+  apps = { 'auth.e2e.test': authApp }
+  const es = await bootServer({ cmd: './bin/foldbase', dir: resolve(here, '../../../../foldbase/go'), env: {
+    FOLDBASE_AUTH: 'service-jwt', FOLDBASE_JWT_ISSUER: ISSUER, FOLDBASE_REQUIRE_JWKS: '1', FOLDBASE_JWT_SECRET: '', JWT_SECRET: '',
+    FOLDBASE_JWKS_URI: `http://127.0.0.1:${(authServer.address() as AddressInfo).port}/api/.well-known/jwks.json`,
+  } })
   fbBase = es.base; fbStop = es.stop
-  svcToken = signJwt({ sub: 'e2e-services', type: 'service' }, FB_SECRET)
-  const fbFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: svcToken, tenant })
+  testFbToken = serviceTokenSource({ auth_url: ISSUER, client_id: 'e2e-services', client_secret: CLIENT_SECRETS['e2e-services'], audience: 'foldbase', fetch: router })
+  const fbFor = (tenant: string) => new FoldBase({ baseUrl: fbBase, token: testFbToken, tenant })
   const iamFb = fbFor('iam'); await iamDefinitions(iamFb)
   const orgFb = fbFor('org'); await orgDefinitions(orgFb)
-  const custFb = fbFor('customers'); await customersDefinitions(custFb)
+  // customers as index.ts wires it: no FOLDBASE_TOKEN, its foldbase token from auth on its own client secret
   const custOrg = customersOrgAccess('https://org.e2e.test', process.env, router)
+  const custFb = customersFoldbase(custOrg.tokens, { ...process.env, FOLDBASE_SERVICE_URL: fbBase }, () => {}).fb
+  await customersDefinitions(custFb)
   apps = {
-    'auth.e2e.test': createAuth({ kv: new (class { m = new Map<string, string>(); async get(k: string) { return this.m.get(k) ?? null } async set(k: string, v: string) { this.m.set(k, v) } async del(k: string) { this.m.delete(k) } })() as never }),
+    'auth.e2e.test': authApp,
     'iam.e2e.test': createIam(iamFb, { org: null }),
     'org.e2e.test': createOrg(orgFb),
     'customers.e2e.test': createCustomers(custFb, 'https://org.e2e.test', { org: custOrg }),
@@ -164,6 +181,7 @@ afterAll(async () => {
   process.env = { ...savedEnv }
   resetRealm(); resetAuthVerifier(); resetAuthExchange()
   await fbStop?.()
+  await new Promise<void>((r) => (authServer ? authServer.close(() => r()) : r()))
 })
 
 const claudeCodeDocument = () => setClientDocumentFetcher(async (url) => {

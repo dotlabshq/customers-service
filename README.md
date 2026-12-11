@@ -19,7 +19,8 @@ The mounts follow workspace ADR 0003:
 | Mount | What | Published |
 |---|---|---|
 | `/api` | the API | at `/v1/customers`; the gateway replaces the prefix |
-| `/healthz` | liveness | never; internal network only |
+| `/healthz` | liveness: 200 while the process runs; `ready: true\|false` (0.10.0) | never; internal network only |
+| `/readyz` | readiness (0.10.0): 200 once the projections are registered with foldbase, else `503 not_ready` with `Retry-After`. Until then the API answers the same 503 | never; internal network only |
 
 `/ui` (pages) and `/_` (internal routes) are the other two mounts; this service
 has neither yet. The API is also still mounted at the root and under `/v1`, for
@@ -189,8 +190,23 @@ these the person may do in the organization, keeps the answer for a few seconds
 and tests it with `can()`. A missing permission is `403` with the permission
 named; org-service not answering is `502`. **Until the registration succeeds a
 person is refused everything**, so in a realm on ES256 the service needs its
-own client at auth-service (see Env). A **service token** acts as itself and is
-not asked about; which services may do what is not narrowed yet.
+own client at auth-service (see Env).
+
+A **service token** acts as itself (0.10.0, workspace ADR 0013 D6). org-service is not asked about it; customers checks
+it against its own manifest, `CUSTOMERS_ACTIONS[action].services`, locally (`@baseworks/auth/service-callers`):
+
+| Action | Services that may call it as themselves | Why (the callers' code, 2026-12-11) |
+|---|---|---|
+| `customer.read` | `stripe`, `product` | stripe reads the customer of an invoice it mirrors or announces, and pay/invoice forward stripe's token when they resolve a customer for it; a product backend finds its customers by `external_id` and lists them (today driptab), and billing and stripe's checkout/portal forward the product's token |
+| `customer.write` | `stripe`, `product` | stripe creates the customer of an invoice it mirrors; a product backend creates and updates its customers (driptab) |
+| `customer.archive` | none | nothing archives or restores as itself |
+
+A name matches the caller's `sub` when it is the same, the name with `-service` (`stripe-service`), or when the realm
+maps it: `SERVICE_CALLERS=stripe:<client id>,…`. **`product`** is a role: it matches only what the realm maps to it,
+`SERVICE_CALLERS=product:driptab`. **0.10.0 does not refuse**: an unlisted service call is allowed and logged as one
+JSON line `{"level":"warn","event":"service_call_not_listed","service":"customers","caller":…,"action":…,"route":…,"org_id":…,"enforced":false}`.
+`ENFORCE_SERVICE_ACTIONS=1` makes it `403 { error: "forbidden", reason: "service_not_allowed", permission }`; 1.0
+refuses by default. Rules about data are unchanged: a service may not claim or clear a lock (`person_only`).
 
 ## Webhooks (0.8.0)
 
@@ -226,15 +242,25 @@ therefore skips that resolution: a service must name the org by its id.
 ## Env
 
 - `FOLDBASE_URL` (or `FOLDBASE_SERVICE_URL`) — the shared foldbase.
+- `FOLDBASE_TOKEN` — **deprecated (0.10.0), removed in 1.0.** A fixed foldbase token. Set: used as before, and the
+  boot logs one deprecation line. Unset: customers asks auth for a token for audience `foldbase` with its own
+  credential (below), renewed before it ends; auth must list it in `AUTH_SERVICE_AUDIENCES=foldbase=…,customers`
+  (auth-service 2.9.0 or later) and foldbase must verify through auth's JWKS (`FOLDBASE_JWKS_URI`, foldbase 0.6.0).
 - `ORG_SERVICE_URL` — org-service's own address (not a gateway's): membership,
   permissions, and the registration at `/_/apps/register`.
 - `AUTH_URL`, `CUSTOMERS_SERVICE_CLIENT_SECRET` (and `CUSTOMERS_SERVICE_CLIENT_ID`,
-  default `customers`) — the service's own identity for that registration, from
-  auth-service's `AUTH_SERVICE_CLIENTS`. Without them it signs with `JWT_SECRET`,
-  which only a realm still on the shared secret accepts.
+  default `customers`) — the service's own identity (method A), from auth-service's `AUTH_SERVICE_CLIENTS`: the one
+  credential for every call it makes as itself (org and webhooks registration, its foldbase token).
+- `SERVICE_PRIVATE_KEY` — (0.10.0) its key pair's private half (method B, workspace ADR 0013 D4): EC P-256, PKCS#8 PEM
+  or base64 of it, from `keygen service customers` in auth-service, whose public half goes in auth's
+  `AUTH_SERVICE_KEYS`. Set, the secret is not sent. Needs `AUTH_ISSUER`.
+- `SERVICE_CALLERS` — (0.10.0) `<name>:<client id>,…` when a calling service's client id is neither its name nor
+  `<name>-service`; `product:<client id>` names the realm's product backend. The same value in every service.
+- `ENFORCE_SERVICE_ACTIONS` — (0.10.0) `1`: refuse a service call `CUSTOMERS_ACTIONS` does not list (403). Unset:
+  allow and log `service_call_not_listed`.
 - `CUSTOMERS_PERMISSION_CACHE_SECONDS` — how long an answer is kept; default 15. The memory is keyed on the credential (`credentialKey(principal)` + organization), never on the person: a session and a read-only token of one person do not share an answer (0.6.1).
-- `JWT_SECRET` — legacy HS256 realm secret, accepted while set. A realm on
-  ES256 sets `AUTH_JWKS_URI` (plus `AUTH_ISSUER` / `AUTH_AUDIENCE`) instead.
+- `AUTH_JWKS_URI`, `AUTH_ISSUER`, `AUTH_AUDIENCE` — verify realm tokens (ES256 only since `@baseworks/auth` 3.0;
+  `JWT_SECRET` is not read).
 - `PORT` (3008 in the dev realm).
 
 See `.env.example`.
@@ -250,7 +276,11 @@ bw customers         # and the CLI reaches it there
 ```
 
 `pnpm test` boots a real foldbase on an in-memory SQLite and stands in for
-org-service, so the membership gate is exercised rather than stubbed away.
+org-service, so the membership gate is exercised rather than stubbed away. The e2e
+(`src/__tests__/e2e/`) runs the real auth, iam and org code over foldbase 0.6.0 (the Go binary) verifying through
+auth's JWKS only (`FOLDBASE_REQUIRE_JWKS=1`): customers has no `FOLDBASE_TOKEN` there and gets its foldbase token from
+auth, once with its client secret and once (a second instance) with a key pair; foldbase refuses a realm-audience
+token, a session and an HS256 token.
 
 Build/publish the image with the justfile:
 

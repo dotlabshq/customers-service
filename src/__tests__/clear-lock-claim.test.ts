@@ -5,8 +5,7 @@
 import { createHash } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { FoldBase } from '@baseworks/foldbase'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
-import { JWT_SECRET, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
+import { realm, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
 type Ev = { type: string; actor?: string; payload: Record<string, any> }
@@ -26,7 +25,7 @@ beforeEach(async () => {
 })
 afterEach(() => restoreOrg())
 
-const sign = (claims: Record<string, unknown>) => signHs256Jwt(claims as never, JWT_SECRET, 3600)
+const sign = (claims: Record<string, unknown>) => realm.sign(claims, 3600)
 const raw = () => new FoldBase({ baseUrl: fb.base, token: fb.svcToken, tenant: orgId }).withAuth({ uid: 'customers-service', role: 'admin' })
 const stream = async (id: string) => (await raw().readStream(id)) as unknown as Ev[]
 

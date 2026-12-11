@@ -2,6 +2,45 @@
 
 customers-service and `@baseworks/customers` (`clients/ts`).
 
+## 0.10.0
+
+Workspace ADR 0013, step 3, stage 1: no shared secret in customers, its foldbase token from auth, and service callers
+named per action. A minor: every setting a running realm has keeps working; what is deprecated goes in 1.0. The client
+(`@baseworks/customers`) does not change.
+
+**Needs:** `@baseworks/auth` 3.0 (realm tokens are verified through `AUTH_JWKS_URI` only; `JWT_SECRET` is not read);
+org-service 0.12 or later (the manifest now carries `services`). Only without `FOLDBASE_TOKEN`: auth-service 2.9.0 or
+later listing customers for the foldbase audience (`AUTH_SERVICE_AUDIENCES=foldbase=…,customers`), and foldbase 0.6.0
+verifying through auth's JWKS (`FOLDBASE_JWKS_URI`, `FOLDBASE_JWT_ISSUER`). Only with `SERVICE_PRIVATE_KEY`:
+auth-service 2.10.0 with customers' public key in `AUTH_SERVICE_KEYS`.
+
+- **Identity.** customers' own token (registering with org-service and webhooks-service) comes from `serviceIdentity()`
+  in `@baseworks/auth/service-token`: `SERVICE_PRIVATE_KEY` (a key pair, method B) when set, else
+  `CUSTOMERS_SERVICE_CLIENT_SECRET` (method A), as before. The `JWT_SECRET` fallback that signed its token locally is
+  gone (removed from `@baseworks/auth` in 3.0); nothing in customers' code reads `JWT_SECRET` (a test checks).
+- **foldbase token.** `FOLDBASE_TOKEN` is **deprecated**: set, it is used as before and the boot logs one line saying
+  so. Unset, customers asks auth for a token for audience `foldbase` with the same credential, per request through the
+  foldbase client and renewed before it ends. Neither a token nor a credential: no token, for a foldbase without auth.
+- **Boot.** The projections are registered with foldbase in the background, retried (1 s doubling to 30 s) until it
+  works, instead of awaited before serving. Until then the API answers `503 { error: "not_ready" }` with
+  `Retry-After: 5`. `/healthz` stays 200 and adds `ready: true|false`; the new `/readyz` answers 200 when ready and the
+  same 503 before.
+- **Service callers (ADR 0013 D6).** A service calling as itself is no longer passed on every route. Each action in
+  `CUSTOMERS_ACTIONS` names who may: `customer.read` and `customer.write` stripe and `product` (the realm's product
+  backend, matched only through `SERVICE_CALLERS=product:<client id>`, e.g. `product:driptab`); `customer.archive`
+  nobody. pay, invoice and billing forward their caller's realm token, so customers sees stripe or the product there,
+  not them. **Stage 1:** an unlisted call is still allowed and logged as one JSON line `event:
+  service_call_not_listed`; `ENFORCE_SERVICE_ACTIONS=1` refuses it with `403 { error: "forbidden", reason:
+  "service_not_allowed", permission }`. 1.0 refuses by default. Rules about data are unchanged (a service may not
+  claim or clear a lock: `person_only`).
+- **Removed in 1.0** (not now): `FOLDBASE_TOKEN`; allowing an unlisted service call.
+- Tests: tokens are ES256, verified through a local JWKS (`@baseworks/auth/testing`); the realm, OAuth and MCP e2e
+  boot foldbase 0.6.0 with `FOLDBASE_REQUIRE_JWKS=1` against the real auth-service code, and customers has no
+  `FOLDBASE_TOKEN` there. The OAuth e2e follows auth-service 2.8 (the consent form names the agent the connection works
+  as; the connection's events carry that agent as actor with the connection as `act`; consent is remembered only for a
+  person in at most one organization) and iam-service 0.12.2 (Connections listed apart from agents): its 16 failures
+  were the tests, not customers.
+
 ## 0.9.2
 
 - Security: hono 4.13.24, @hono/node-server 1.19.19; advisories GHSA-h7mg-cq63-vhpq (RegExpRouter skips wildcard middleware), GHSA-4m76-xfj5-7975 (`mount()` bypass), GHSA-46wx-v44x-9hh2, GHSA-4h7h-rv7c-7m2v, GHSA-hxh3-vqpv-xpqv, GHSA-5r4p-p66f-jhc7, GHSA-3gg2-335m-rxc6 (hono); GHSA-jpvv-r467-5p4w (@hono/node-server, backslash as a path separator). No API change; a request whose path holds a raw backslash is now answered 400.

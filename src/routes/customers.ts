@@ -6,6 +6,7 @@ import { isSession } from '@baseworks/auth/principal'
 import { requireOrg } from '@baseworks/org/hono'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { permit, type OrgAccess } from '../lib/org.js'
+import { alwaysReady, type Readiness } from '../lib/ready.js'
 import { StoreError, type Store } from '../store.js'
 
 const AddressSchema = z.object({
@@ -104,8 +105,10 @@ function fail(err: unknown): never {
  *      service's actions the person may do there, and the route names the one
  *      it needs. No role is named here.
  */
-export function customersRouter(store: Store, orgBaseUrl: string, org: OrgAccess) {
+export function customersRouter(store: Store, orgBaseUrl: string, org: OrgAccess, ready: Readiness = alwaysReady('customers-service')) {
   const app = new Hono()
+  // Every route here reads or writes foldbase: until the projections are registered, 503 not_ready (never a 500).
+  app.use('*', ready.gate())
   app.use('*', requireAuth)
 
   // Which org this request is for: `X-Org-Id` resolved through the PDP to

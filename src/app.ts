@@ -6,6 +6,7 @@ import { PROJECTIONS, POLICIES } from '@baseworks/customers/projections'
 import { customersRouter } from './routes/customers.js'
 import { orgAccess, type OrgAccess } from './lib/org.js'
 import { StoreError, createStore } from './store.js'
+import { alwaysReady, type Readiness } from './lib/ready.js'
 
 // Read once: the release is a build-time fact, and re-reading it per request
 // would turn a manifest fetch into disk I/O.
@@ -41,12 +42,16 @@ const onError = (err: Error, c: Context) => {
  * and asks it what the caller may do (`opts.org`, built from the same address
  * unless a test hands one in).
  */
-export function createApp(fb: FoldBase, orgBaseUrl: string, opts: { org?: OrgAccess } = {}): Hono {
+export function createApp(fb: FoldBase, orgBaseUrl: string, opts: { org?: OrgAccess; ready?: Readiness } = {}): Hono {
   const store = createStore(fb)
   const org = opts.org ?? orgAccess(orgBaseUrl)
   const app = new Hono()
 
-  app.get('/healthz', (c) => c.json({ ok: true, service: 'customers-service' }))
+  // Without one, the caller registered the projections before building the app.
+  const ready = opts.ready ?? alwaysReady('customers-service')
+  // Liveness: 200 while the process runs, and whether it is ready yet. Readiness: /readyz, 503 until ready.
+  app.get('/healthz', (c) => c.json({ ok: true, service: 'customers-service', ready: ready.ready }))
+  app.get('/readyz', (c) => ready.readyz(c))
 
   // The mounts (workspace ADR 0003):
   //
@@ -82,7 +87,7 @@ export function createApp(fb: FoldBase, orgBaseUrl: string, opts: { org?: OrgAcc
     }
   }
 
-  const router = customersRouter(store, orgBaseUrl, org)
+  const router = customersRouter(store, orgBaseUrl, org, ready)
 
   const api = new Hono()
   api.get('/.well-known/service', manifest)
