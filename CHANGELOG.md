@@ -2,6 +2,14 @@
 
 customers-service and `@baseworks/customers` (`clients/ts`).
 
+## @baseworks/customers 0.8.3 (client only; the service stays 0.10.0)
+
+- Pins `@baseworks/mcp` 0.3.1, which depends on `@baseworks/auth` 3.0.0 (workspace ADR 0013): a product on auth 3.0 holds
+  one auth copy. No API change.
+- Published with the current siblings, as every release is: `@baseworks/foldbase` 0.3.0 (was 0.2.0; the client uses
+  only `defineAggregate` and `defineProjection`, unchanged) and `@baseworks/webhooks` 0.2.0.
+- Publish after `@baseworks/mcp` 0.3.1 is on npm: the release pins the latest published mcp.
+
 ## 0.10.0
 
 Workspace ADR 0013, step 3, stage 1: no shared secret in customers, its foldbase token from auth, and service callers
