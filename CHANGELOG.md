@@ -2,6 +2,25 @@
 
 customers-service and `@baseworks/customers` (`clients/ts`).
 
+## 0.11.0
+
+Workspace ADR 0014 and Flect RFC-0023: inside a realm a service is reached by its name. A minor: a
+deployment that sets its addresses keeps working unchanged. The client `@baseworks/customers` is unchanged.
+
+**Needs:** `@baseworks/auth` 3.1.0.
+
+- **The image defaults the other services to their names**: `AUTH_SERVICE_URL=http://auth:3000`, `ORG_SERVICE_URL=http://org:3000`, `FOLDBASE_SERVICE_URL=http://foldbase:3001`. In a compose file
+  and in a Flect scope (RFC-0023) the service name is the host name, so a realm sets no addresses. Any of them
+  can still be set; a value that is present but empty means that service is not there.
+- **auth's settings have defaults** (from `@baseworks/auth` 3.1): `AUTH_URL` is `<AUTH_SERVICE_URL>/api`,
+  `AUTH_JWKS_URI` is under it, `AUTH_ISSUER` is `APP_PUBLIC_URL`. Set `APP_PUBLIC_URL`, or the issuer is not
+  checked (a warning at boot says so).
+- **The image carries its public routes as Traefik labels** (`/v1/customers`), for a gateway that reads
+  them from Docker. Flect ignores them; `expose` in `flect.toml` is as before.
+- `WEBHOOKS_SERVICE_URL` has no default: without it no events are sent, as before.
+
+- Tried locally in containers on 2026-12-14 with no address settings at all.
+
 ## @baseworks/customers 0.8.3 (client only; the service stays 0.10.0)
 
 - Pins `@baseworks/mcp` 0.3.1, which depends on `@baseworks/auth` 3.0.0 (workspace ADR 0013): a product on auth 3.0 holds
