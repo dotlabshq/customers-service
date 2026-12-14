@@ -17,7 +17,7 @@ import { createOrgClient, permissionReader } from '@baseworks/org'
  * Until the registration has succeeded org-service answers with no
  * permissions, so a person is refused everything. Closed, not open.
  *
- *   ORG_SERVICE_URL                  org-service's own address (not a gateway's)
+ *   ORG_SERVICE_URL                  org-service's own address; default: the realm's gateway (`BASEWORKS_GATEWAY`)
  *   AUTH_URL                         auth-service's API, for this service's own tokens
  *   CUSTOMERS_SERVICE_CLIENT_ID      default `customers`: the name it registers as, its client id at auth
  *   SERVICE_PRIVATE_KEY        its key pair's private half (method B, ADR 0013 D4); with it the
@@ -88,10 +88,10 @@ export interface OrgAccess {
 
 type Env = Record<string, string | undefined>
 
-export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: typeof fetch): OrgAccess {
+export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: typeof fetch, internalUrl?: string): OrgAccess {
   const ttl = Number(env['CUSTOMERS_PERMISSION_CACHE_SECONDS'] ?? 15)
   const remembered = permissionReader({ ttl_seconds: Number.isFinite(ttl) ? ttl : 15 })
-  const client = (token: string) => createOrgClient({ base_url: baseUrl, token, ...(fetchImpl ? { fetch: fetchImpl } : {}) })
+  const client = (token: string) => createOrgClient({ base_url: baseUrl, token, ...(internalUrl ? { internal_url: internalUrl } : {}), ...(fetchImpl ? { fetch: fetchImpl } : {}) })
   // One credential, any audience: the realm token here, the foldbase one in index.ts.
   const tokens = customersIdentity(env, fetchImpl)
 

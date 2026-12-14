@@ -1,3 +1,4 @@
+import { serviceBases } from '@baseworks/auth/gateway'
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import { logger } from 'hono/logger'
@@ -12,19 +13,19 @@ import { readiness } from './lib/ready.js'
 const env = createEnv()
 
 // org-service decides. Every request verifies membership there and asks what
-// the caller may do. Its own address, not a gateway's: registration is internal.
-const orgBaseUrl =
-  process.env['ORG_SERVICE_URL'] ??
-  process.env['ORG_URL'] ??
-  (process.env['BASEWORKS_GATEWAY'] ? `${process.env['BASEWORKS_GATEWAY'].replace(/\/$/, '')}/org` : undefined)
-if (!orgBaseUrl) throw new Error('ORG_SERVICE_URL not configured (needed for org membership checks)')
+// the caller may do. Its own address (`ORG_SERVICE_URL`, or the older `ORG_URL`),
+// else the realm's gateway (`BASEWORKS_GATEWAY`): `/v1/org` for its API and
+// `/_/org` for the registration, which is internal.
+const orgBases = serviceBases('org', { ...process.env, ORG_SERVICE_URL: process.env['ORG_SERVICE_URL'] ?? process.env['ORG_URL'] })
+if (!orgBases) throw new Error('org-service is not configured: set BASEWORKS_GATEWAY or ORG_SERVICE_URL (needed for org membership checks)')
+const orgBaseUrl = orgBases.api
 
 const root = new Hono()
 root.use('*', logger())
 // What a person may do here is org-service's to say. This service tells it
 // what its actions ask for, in the background: it does not wait and does not
 // fail without it, and until it succeeds people are refused.
-const org = orgAccess(orgBaseUrl)
+const org = orgAccess(orgBaseUrl, process.env, undefined, orgBases.internal)
 // Private foldbase sibling. Customers are per-org, so the store overrides the
 // tenant per request (`withTenant(orgId)`); the base client is used only for the
 // tenant-independent projection registration below. Its token: a fixed
