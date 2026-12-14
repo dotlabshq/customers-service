@@ -63,8 +63,8 @@ CMD ["./projects/customers-service/node_modules/.bin/tsx", "projects/customers-s
 
 # Where a realm's gateway publishes this service (workspace ADR 0014): Traefik's docker
 # provider reads these from the container, so a compose file needs no route file. A
-# router with no entry point is on every entry; `internal` is the entry that is not
-# published. A deployment changes a path by setting the same label on the container.
+# deployment changes a path by setting the same label on the container. The internal
+# routes (`/_`) are published nowhere: services reach each other by name.
 LABEL traefik.enable="true" \
       traefik.http.services.bw-customers.loadbalancer.server.port="3000" \
       traefik.http.routers.bw-customers-api.rule="PathPrefix(`/v1/customers`)" \
@@ -72,3 +72,10 @@ LABEL traefik.enable="true" \
       traefik.http.routers.bw-customers-api.middlewares="bw-customers-api-strip,bw-customers-api-to" \
       traefik.http.middlewares.bw-customers-api-strip.stripprefix.prefixes="/v1/customers" \
       traefik.http.middlewares.bw-customers-api-to.addprefix.prefix="/api"
+
+# The other services of the realm, by name (workspace ADR 0014; Flect RFC-0023): in a
+# compose file and in a Flect scope the service name is the host name. Set one to
+# another address to change it, or to an empty value when the realm has no such service.
+ENV AUTH_SERVICE_URL=http://auth:3000 \
+    ORG_SERVICE_URL=http://org:3000 \
+    FOLDBASE_SERVICE_URL=http://foldbase:3001
