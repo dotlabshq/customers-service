@@ -59,3 +59,15 @@ EXPOSE 3000
 USER svc
 
 CMD ["node", "dist/index.js"]
+
+# Where a realm's gateway publishes this service (workspace ADR 0014): Traefik's docker
+# provider reads these from the container, so a compose file needs no route file. A
+# router with no entry point is on every entry; `internal` is the entry that is not
+# published. A deployment changes a path by setting the same label on the container.
+LABEL traefik.enable="true" \
+      traefik.http.services.bw-customers.loadbalancer.server.port="3000" \
+      traefik.http.routers.bw-customers-api.rule="PathPrefix(`/v1/customers`)" \
+      traefik.http.routers.bw-customers-api.service="bw-customers" \
+      traefik.http.routers.bw-customers-api.middlewares="bw-customers-api-strip,bw-customers-api-to" \
+      traefik.http.middlewares.bw-customers-api-strip.stripprefix.prefixes="/v1/customers" \
+      traefik.http.middlewares.bw-customers-api-to.addprefix.prefix="/api"
