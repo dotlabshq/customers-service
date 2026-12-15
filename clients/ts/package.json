@@ -1,6 +1,6 @@
 {
   "name": "@baseworks/customers",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "description": "Customers capability: typed HTTP client, event catalog, projections, and CLI plugin for customers-service. Contract-first, versioned with the service.",
   "repository": {
     "type": "git",

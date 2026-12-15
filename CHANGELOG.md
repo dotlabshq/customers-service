@@ -2,6 +2,12 @@
 
 customers-service and `@baseworks/customers` (`clients/ts`).
 
+## @baseworks/customers 0.8.4 (client only; the service stays 0.11.0)
+
+- Pins `@baseworks/mcp` 0.3.2 (an MCP endpoint answers `GET` with 405 instead of hanging), which depends on
+  `@baseworks/auth` 3.1.0: a product on auth 3.1 holds one auth copy. No API change; the siblings stay
+  `@baseworks/foldbase` 0.3.0 and `@baseworks/webhooks` 0.2.0.
+
 ## 0.11.0
 
 Workspace ADR 0014 and Flect RFC-0023: inside a realm a service is reached by its name. A minor: a
