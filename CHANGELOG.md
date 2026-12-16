@@ -2,6 +2,14 @@
 
 customers-service and `@baseworks/customers` (`clients/ts`).
 
+## 0.11.1
+
+- **The image says its own version.** `/.well-known/service` answered `"version": "0.0.0"`, because the image did not
+  hold the service's `package.json`; it does now.
+- **`/openapi.yaml` is served from the image.** It answered 404 for the same reason.
+- CI and the image release start the image and check both before it is pushed.
+- Dependency updates since 0.11.0: `@hono/zod-validator` 0.9.1.
+
 ## @baseworks/customers 0.8.4 (client only; the service stays 0.11.0)
 
 - Pins `@baseworks/mcp` 0.3.2 (an MCP endpoint answers `GET` with 405 instead of hanging), which depends on
